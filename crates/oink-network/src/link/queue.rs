@@ -129,6 +129,11 @@ impl Queue {
         self.heartbeat.store(None);
         self.post_at(encoded, limit, Some(std::time::Instant::now()), Stage::Enqueue)
     }
+    /// Enqueue a state-neutral motion record without invalidating the existing
+    /// held-state heartbeat snapshot (motion never alters focus or held keys/buttons).
+    pub(super) fn post_preserving_heartbeat(&self, encoded: Vec<u8>, limit: usize) -> Result<(), PostError> {
+        self.post_at(encoded, limit, Some(std::time::Instant::now()), Stage::Enqueue)
+    }
     pub(super) fn set_heartbeat(
         &self,
         messages: Vec<Vec<u8>>,

@@ -3050,6 +3050,7 @@ impl Router {
             let drop = match &msg {
                 InputMsg::Motion { .. }
                 | InputMsg::RelativeMotion { .. }
+                | InputMsg::MotionDatagram { .. }
                 | InputMsg::Scroll { .. }
                 | InputMsg::KeyRepeat { .. } => true,
                 // 手势的结束照常处理（Dock 不会停在半途）。
@@ -3111,6 +3112,9 @@ impl Router {
                 y,
             } => {
                 self.receive_relative(origin, epoch, generation, seq, x, y);
+            }
+            InputMsg::MotionDatagram { .. } => {
+                // Decoded into incremental `InputMsg::Motion` at the stream boundary.
             }
             InputMsg::Motion { seq, dx, dy } => {
                 tracing::debug!(target: "oink_cursor_timing",
@@ -4681,7 +4685,10 @@ impl Router {
             InputMsg::Motion { dx, dy, .. } => *dx != 0. || *dy != 0.,
             InputMsg::Gesture { gesture, .. } => !gesture.ends(),
             InputMsg::TouchpadContacts(frame) => !frame.phase.ends(),
-            InputMsg::KeyRepeat { .. } | InputMsg::Scroll { .. } | InputMsg::RelativeMotion { .. } => true,
+            InputMsg::KeyRepeat { .. }
+            | InputMsg::Scroll { .. }
+            | InputMsg::RelativeMotion { .. }
+            | InputMsg::MotionDatagram { .. } => true,
             _ => false,
         }
     }

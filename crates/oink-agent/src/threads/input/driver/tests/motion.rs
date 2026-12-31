@@ -87,6 +87,7 @@ fn first_crossing_motion_has_one_budget_deadline_while_focus_is_unpaced() {
     let (mut read, _) = h.outbound(1);
     drain(&mut read);
     let now = h.driver.now;
+    h.driver.budget.reset(EventFrequency::Hz125, now);
     h.driver.budget.consume(now);
     h.driver.budget.consume(now);
     let focus = Message::Control(ControlMsg::FocusEnter {
@@ -116,12 +117,13 @@ fn first_crossing_motion_has_one_budget_deadline_while_focus_is_unpaced() {
 }
 
 #[test]
-fn default_budget_coalesces_distance_and_flushes_the_last_move_at_eight_ms() {
+fn default_budget_is_unlimited_and_explicit_hz125_coalesces_at_eight_ms() {
     let mut h = Harness::new();
     let (mut read, _datagrams) = h.outbound(1);
     drain(&mut read); // Opening records are not motion.
     let now = h.driver.now;
-    assert_eq!(h.driver.budget.frequency(), EventFrequency::Hz125);
+    assert_eq!(h.driver.budget.frequency(), EventFrequency::Unlimited);
+    h.driver.budget.reset(EventFrequency::Hz125, now);
     for seq in 0..2 {
         h.driver.send(peer(), motion(seq, 1., -2.));
     }
@@ -135,6 +137,43 @@ fn default_budget_coalesces_distance_and_flushes_the_last_move_at_eight_ms() {
     h.driver.poll(now + Duration::from_millis(8));
     assert_eq!(drain(&mut read), vec![motion(3, 2., -3.)]);
     assert!(h.driver.motion.is_none());
+}
+
+#[test]
+fn remote_motion_preserves_heartbeat_without_rebuilding_snapshot() {
+    use oink_foundation::input::InputEvent;
+    let mut h = Harness::new();
+    h.driver.command(InputCommand::LocalDisplays(vec![fixture_display()]));
+    let (mut read, _datagrams) = h.outbound(1);
+    let (writer, _motion) = h.inbound(1);
+    opening(&writer, &remote(), true);
+    h.attach();
+    h.driver.command(InputCommand::MovePointerTo(peer()));
+    assert_eq!(h.driver.adapter.router().focus().holder, peer());
+    // First activity can emit a reliable UserActivity control record.
+    h.driver.event(&CapturedEvent {
+        physical: true,
+        event: InputEvent::PointerDelta { dx: 2., dy: -1. },
+        source: SourceKind::Mouse,
+        time_us: 0,
+        cursor: None,
+    });
+    drain(&mut read);
+    let initial = heartbeat(&h.driver);
+    assert!(!initial.is_empty());
+    let before = h.driver.heartbeat_refreshes;
+    for _ in 0..32 {
+        h.driver.event(&CapturedEvent {
+            physical: true,
+            event: InputEvent::PointerDelta { dx: 2., dy: -1. },
+            source: SourceKind::Mouse,
+            time_us: 0,
+            cursor: None,
+        });
+    }
+    assert_eq!(h.driver.heartbeat_refreshes, before);
+    assert_eq!(heartbeat(&h.driver), initial);
+    assert_eq!(drain(&mut read).len(), 32);
 }
 
 #[test]
@@ -180,6 +219,7 @@ fn pending_motion_precedes_buttons_keys_scroll_and_focus_handoff_without_waiting
         let mut h = Harness::new();
         let (mut read, _datagrams) = h.outbound(1);
         drain(&mut read);
+        h.driver.budget.reset(EventFrequency::Hz125, h.driver.now);
         for seq in 0..4 {
             h.driver.send(peer(), motion(seq, 1., -2.));
         }
@@ -196,6 +236,7 @@ fn explicit_unlimited_sends_every_move_and_switching_flushes_the_old_tail() {
     let mut h = Harness::new();
     let (mut read, _datagrams) = h.outbound(1);
     drain(&mut read);
+    h.driver.budget.reset(EventFrequency::Hz125, h.driver.now);
     for seq in 0..4 {
         h.driver.send(peer(), motion(seq, 1., 2.));
     }
@@ -250,4 +291,124 @@ fn contact_frames_are_reliable_and_unpaced_at_both_motion_settings() {
         assert_eq!(drain(&mut read), messages);
         assert!(h.driver.motion.is_none());
     }
+}
+
+#[test]
+fn motion_datagram_uses_i1_for_sweeps_and_flushes_i0_barrier_before_clicks_and_tail() {
+    let mut h = Harness::new();
+    let (mut read, datagrams) = h.outbound(1);
+    let mut caps: Vec<String> = fixture_admission(peer(), LinkId(1))
+        .agreement
+        .enabled()
+        .map(str::to_owned)
+        .collect();
+    caps.push("oink.input.motion-datagram/1".to_owned());
+    let admission = wire::PeerAdmission {
+        boot: fixture_boot(peer()),
+        link: LinkId(1),
+        agreement: Arc::new(oink_protocol::v1::admission::Agreement::new(caps).unwrap()),
+    };
+    h.driver.command(InputCommand::PeerAdmission(admission.clone()));
+    drain(&mut read);
+
+    // Continuous desktop motion rides over I1 datagrams, not reliable I0.
+    h.driver.send(peer(), motion(1, 10., -4.));
+    h.driver.send(peer(), motion(2, 5., 2.));
+    assert!(drain(&mut read).is_empty(), "sweeps should not emit reliable I0");
+    let mut sent_dgrams = Vec::new();
+    while let Ok(Some(bytes)) = datagrams.take() {
+        let Ok(wire::Decoded::Packet(packet)) = wire::decode(&bytes, &admission, true) else {
+            panic!("expected datagram packet");
+        };
+        sent_dgrams.push(packet);
+    }
+    assert_eq!(
+        sent_dgrams,
+        vec![
+            Message::Input(InputMsg::MotionDatagram {
+                epoch: 1,
+                generation: 1,
+                seq: 1,
+                x: 10.,
+                y: -4.,
+            }),
+            Message::Input(InputMsg::MotionDatagram {
+                epoch: 1,
+                generation: 1,
+                seq: 2,
+                x: 15.,
+                y: -2.,
+            }),
+        ]
+    );
+
+    // An ordering barrier (click) flushes the final cumulative total on reliable I0 first.
+    let click = Message::Input(InputMsg::Button {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    h.driver.send(peer(), click.clone());
+    let mut reliable = Vec::new();
+    while let Ok(Some(bytes)) = read.take() {
+        let Ok(wire::Decoded::Packet(packet)) = wire::decode(&bytes, &admission, false) else {
+            panic!("expected reliable packet");
+        };
+        reliable.push(packet);
+    }
+    assert_eq!(
+        reliable,
+        vec![
+            Message::Input(InputMsg::MotionDatagram {
+                epoch: 1,
+                generation: 1,
+                seq: 3,
+                x: 15.,
+                y: -2.,
+            }),
+            click,
+        ]
+    );
+
+    // Subsequent motion starts generation 2; 15ms idle tail flushes I0 for hover accuracy.
+    h.driver.send(peer(), motion(3, 3., 7.));
+    assert!(datagrams.take().unwrap().is_some());
+    assert!(read.take().unwrap().is_none());
+    let now = h.driver.now;
+    h.driver.poll(now + Duration::from_millis(16));
+    let tail_bytes = read.take().unwrap().expect("15ms tail I0 barrier");
+    let Ok(wire::Decoded::Packet(tail)) = wire::decode(&tail_bytes, &admission, false) else {
+        panic!("expected tail barrier");
+    };
+    assert_eq!(
+        tail,
+        Message::Input(InputMsg::MotionDatagram {
+            epoch: 1,
+            generation: 2,
+            seq: 2,
+            x: 3.,
+            y: 7.,
+        })
+    );
+}
+
+#[test]
+fn rx_motion_datagram_heals_packet_loss_discards_reordering_and_respects_generation_barriers() {
+    let mut rx = RxMotionDatagram::default();
+    // Normal first packet.
+    assert_eq!(rx.accept(1, 1, 1, 10., 5., true), Some((1, 10., 5.)));
+    // Packet #2 (15, 7) is lost; packet #3 (22, 9) arrives and heals the full delta (12, 4).
+    assert_eq!(rx.accept(1, 1, 3, 22., 9., true), Some((3, 12., 4.)));
+    // Late out-of-order packet #2 is discarded (no rewind or double-apply).
+    assert_eq!(rx.accept(1, 1, 2, 15., 7., true), None);
+    // An early Gen 2 datagram arriving before Gen 1's I0 barrier must NOT jump ahead of Gen 1's click.
+    assert_eq!(rx.accept(1, 2, 1, 5., 0., true), None);
+    // Gen 1 reliable I0 barrier arrives with missing tail (25, 10) -> applies exact residual (3, 1) and closes Gen 1.
+    assert_eq!(rx.accept(1, 1, 4, 25., 10., false), Some((4, 3., 1.)));
+    // Late Gen 1 datagram arriving after Gen 1 closed is discarded.
+    assert_eq!(rx.accept(1, 1, 5, 30., 10., true), None);
+    // Gen 2 datagram #2 arrives carrying full cumulative sum (9, -2) -> recovers Gen 2 #1 automatically.
+    assert_eq!(rx.accept(1, 2, 2, 9., -2., true), Some((2, 9., -2.)));
+    // Gen 2 reliable I0 barrier with no lost tail -> zero residual no-op, advances to Gen 3.
+    assert_eq!(rx.accept(1, 2, 3, 9., -2., false), None);
+    assert_eq!(rx.accept(1, 3, 1, 1., 1., true), Some((1, 1., 1.)));
 }

@@ -430,6 +430,7 @@ fn application_profile() -> oink_network::negotiation::OfferProfile {
             .chain(oink_audio::negotiation::CAPABILITIES.iter().copied())
             .chain([
                 "oink.input.relative/1",
+                "oink.input.motion-datagram/1",
                 "oink.input.gestures/1",
                 "oink.input.contacts/1",
                 "oink.input.trail/1",

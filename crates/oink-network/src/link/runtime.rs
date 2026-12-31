@@ -151,10 +151,15 @@ fn transport(
     credentials: &crate::tls::Credentials,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), crate::NetError> {
     let build = || -> anyhow::Result<_> {
+        let mut ack = quinn::AckFrequencyConfig::default();
+        ack.max_ack_delay(Some(Duration::from_millis(2)))
+            .reordering_threshold(1u32.into());
         let mut t = quinn::TransportConfig::default();
         t.max_concurrent_uni_streams(frame::MAX_UNI_STREAMS.into())
             .max_concurrent_bidi_streams(frame::MAX_BIDI_STREAMS.into())
             .stream_receive_window(frame::STREAM_RECEIVE_WINDOW.into())
+            .initial_rtt(Duration::from_millis(15))
+            .ack_frequency_config(Some(ack))
             .keep_alive_interval(Some(KEEP_ALIVE))
             .max_idle_timeout(Some(IDLE_TIMEOUT.try_into()?))
             .send_window(crate::qos::SEND_WINDOW)
@@ -288,7 +293,10 @@ pub(super) async fn run(
     let waker = Waker::from(Arc::new(Signal(shared.wake.clone())));
     let mut expected: Option<Instant> = None;
     while !network.stop {
-        tokio::task::yield_now().await;
+        // Yield once before service so newly arrived UDP packets reach Quinn's
+        // EndpointDriver, then yield again after service when work was submitted
+        // so ConnectionDriver flushes outbound frames immediately without waiting
+        // for two empty pre-service yields.
         tokio::task::yield_now().await;
         // Rebind outside Quinn's socket callbacks, which hold its endpoint lock.
         // Failure is logged by the socket and resumes Quinn's native I/O errors.
@@ -333,8 +341,18 @@ pub(super) async fn run(
             network.schedule.over_budget_max = network.schedule.over_budget_max.max(elapsed);
         }
         if ended >= network.next_readback {
-            if realtime::read_back().ok() != network.schedule.applied {
-                network.schedule.demoted += 1;
+            if let Some(updated) = realtime::sync_mmcss_priority() {
+                network.schedule.applied = Some(updated);
+            } else if let Ok(current) = realtime::read_back() {
+                let demoted = network
+                    .schedule
+                    .applied
+                    .is_some_and(|a| current.tier != a.tier || current.native < a.native);
+                if demoted {
+                    network.schedule.demoted += 1;
+                } else {
+                    network.schedule.applied = Some(current);
+                }
             }
             network.next_readback = ended + realtime::READBACK_INTERVAL;
         }
@@ -343,6 +361,7 @@ pub(super) async fn run(
             network.next_snapshot = ended + Duration::from_millis(100);
         }
         if progress {
+            tokio::task::yield_now().await;
             expected = Some(ended);
         } else {
             let deadline = network.next_deadline();

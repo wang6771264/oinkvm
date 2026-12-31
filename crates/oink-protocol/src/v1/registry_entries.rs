@@ -25,6 +25,7 @@ message_registry! {
     0x020a => InputVolume(InputVolume), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1"], Suspend;
     0x020b => InputTouchpadContacts(InputTouchpadContacts), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.input.contacts/1"], Suspend;
     0x020c => InputVolumeKeyOrigin(InputVolumeKeyOrigin), [Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1"], Suspend;
+    0x020d => InputMotionDatagram(InputMotionDatagram), [Route {kind:3, transport:Transport::Datagram, extra_capabilities:&[]}, Route {kind:3, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.input/1", "oink.input.motion-datagram/1"], Suspend;
     0x0300 => ClipboardOffer(ClipboardOffer), [Route {kind:4, transport:Transport::Reliable, extra_capabilities:&[]}], ["oink.clipboard/1"], Suspend;
     0x0320 => ContentBeginDelivery(ContentBeginDelivery), [Route {kind:4, transport:Transport::Low, extra_capabilities:&[]}, Route {kind:10, transport:Transport::Low, extra_capabilities:&["oink.drag/1"]}], ["oink.clipboard/1", "oink.low/1"], Suspend;
     0x0321 => ContentDeliveryReady(ContentDeliveryReady), [Route {kind:4, transport:Transport::Low, extra_capabilities:&[]}, Route {kind:10, transport:Transport::Low, extra_capabilities:&["oink.drag/1"]}], ["oink.clipboard/1", "oink.low/1"], Suspend;

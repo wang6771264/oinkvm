@@ -30,7 +30,104 @@ enum OutputOrigin {
     Other,
     PointerShortcut,
     LocalMotion,
+    RemoteMotion,
+    IdleTick,
 }
+const MOTION_DATAGRAM_TAIL_TIMEOUT: Duration = Duration::from_millis(15);
+
+#[derive(Default)]
+struct TxMotionDatagram {
+    epoch: u64,
+    generation: u64,
+    seq: u64,
+    sum_x: f64,
+    sum_y: f64,
+    origin: Option<(oink_foundation::session::Boot, u8)>,
+    last_time: Option<CaptureTime>,
+    tail_deadline: Option<Instant>,
+}
+impl TxMotionDatagram {
+    fn reset(&mut self, epoch: u64) {
+        self.epoch = epoch.max(1);
+        self.generation = 1;
+        self.seq = 0;
+        self.sum_x = 0.0;
+        self.sum_y = 0.0;
+        self.origin = None;
+        self.last_time = None;
+        self.tail_deadline = None;
+    }
+}
+
+#[derive(Default)]
+struct RxMotionDatagram {
+    epoch: u64,
+    expected_gen: u64,
+    seq: u64,
+    sum_x: f64,
+    sum_y: f64,
+}
+impl RxMotionDatagram {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn accept(&mut self, epoch: u64, generation: u64, seq: u64, x: f64, y: f64, lossy: bool) -> Option<(u64, f64, f64)> {
+        if epoch == 0 || generation == 0 || seq == 0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if self.epoch == 0 {
+            if lossy && generation != 1 {
+                return None;
+            }
+            self.epoch = epoch;
+            self.expected_gen = generation;
+        }
+        if epoch < self.epoch {
+            return None;
+        }
+        if epoch > self.epoch {
+            if lossy {
+                return None;
+            }
+            self.epoch = epoch;
+            self.expected_gen = generation;
+            self.seq = 0;
+            self.sum_x = 0.0;
+            self.sum_y = 0.0;
+        }
+        if generation < self.expected_gen {
+            return None;
+        }
+        if generation > self.expected_gen {
+            if lossy {
+                // Never let Gen g+1 motion jump ahead of an in-flight Gen g reliable I0 barrier.
+                return None;
+            }
+            self.expected_gen = generation;
+            self.seq = 0;
+            self.sum_x = 0.0;
+            self.sum_y = 0.0;
+        }
+        let delta = if seq > self.seq {
+            let dx = x - self.sum_x;
+            let dy = y - self.sum_y;
+            self.seq = seq;
+            self.sum_x = x;
+            self.sum_y = y;
+            (dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0)).then_some((seq, dx, dy))
+        } else {
+            None
+        };
+        if !lossy {
+            self.expected_gen = generation.saturating_add(1);
+            self.seq = 0;
+            self.sum_x = 0.0;
+            self.sum_y = 0.0;
+        }
+        delta
+    }
+}
+
 #[derive(Default)]
 struct Pair {
     local_fence: Option<(u64, u64)>,
@@ -42,6 +139,9 @@ struct Pair {
     outbound: Option<(SendStream, Option<DatagramSend>)>,
     inbound: Option<(RecvStream, Option<DatagramRecv>)>,
     lookahead: Option<(Vec<u8>, Instant)>,
+    datagram_drops: u64,
+    tx_motion: TxMotionDatagram,
+    rx_motion: RxMotionDatagram,
     opening: usize,
     attached: bool,
     peer_paused: bool,
@@ -127,6 +227,7 @@ pub(super) struct Driver {
     notices: Arc<Notices>,
     done: std::sync::mpsc::Sender<()>,
     paused: bool,
+    mwb_active: bool,
     emergency_sequence: u64,
     local_emergency_sequence: u64,
     session_locked: Option<bool>,
@@ -253,7 +354,11 @@ impl Driver {
         router.set_volume_notifications_probe(Arc::new(oink_audio::device_notifications::recent_windows_notifications));
         router.set_settings((*settings).clone());
         let native = inject.backend();
+        let initial_mwb = settings.mwb_mode || env_mwb_mode();
         native.set_quicker_compat(settings.quicker_compat);
+        native.set_direct_injection_allowed(!environment.login_desktop && !environment.require_unlocked_session);
+        native.set_mwb_mode(initial_mwb);
+        inject.set_mwb_mode(initial_mwb);
         let modifier_backend = native.clone();
         router.set_modifier_release_probe(Arc::new(move |mask| modifier_backend.reconcile_passed_modifiers(mask)));
         router.set_local_feel(native.feel_profile());
@@ -313,6 +418,7 @@ impl Driver {
             notices,
             done,
             paused: false,
+            mwb_active: false,
             emergency_sequence: 0,
             local_emergency_sequence: 0,
             session_locked: None,
@@ -356,6 +462,25 @@ impl Driver {
             self.session_locked
         };
         self.adapter.router_mut().keyboard_session_locked(locked);
+        self.inject
+            .backend()
+            .set_direct_injection_allowed(locked != Some(true) && !self.environment.login_desktop);
+    }
+    pub(super) fn mwb_mode_enabled(&self) -> bool {
+        self.settings.mwb_mode || env_mwb_mode()
+    }
+    fn apply_mwb_mode(&mut self) {
+        let active = self.mwb_mode_enabled() && !self.paused && !self.stopping && self.update_hold.is_none();
+        self.inject.set_mwb_mode(active);
+        self.inject.backend().set_mwb_mode(active);
+        if self.mwb_active != active {
+            self.mwb_active = active;
+            let _ = oink_foundation::process::set_realtime_mode(active);
+            oink_foundation::realtime::set_high_mmcss_priority(active);
+            if let Some(updated) = oink_foundation::realtime::sync_mmcss_priority() {
+                self.scheduler.applied = Some(updated);
+            }
+        }
     }
     fn begin_group_join(&mut self) {
         // The adapter owns attachment, not just Router's peer table. Fence any
@@ -369,12 +494,14 @@ impl Driver {
         }
         self.adapter.router_mut().begin_group_join();
     }
-    fn refresh(&mut self) {
+    fn refresh(&mut self) -> bool {
+        let mut any_changed = false;
         self.adapter
             .router_mut()
             .set_touchpad_contacts(self.inject.backend().touchpad_contacts());
         let layout = self.snapshots.layout.load();
         if !Arc::ptr_eq(&layout, &self.layout) {
+            any_changed = true;
             let focus = self.adapter.router().focus().holder;
             // Input claims can arrive before the ordinary config owner publishes
             // reconnect availability. Repeated absence in its snapshots is not
@@ -402,13 +529,15 @@ impl Driver {
         }
         let settings = self.snapshots.settings.load();
         if !Arc::ptr_eq(&settings, &self.settings) {
+            any_changed = true;
+            let mwb_changed = settings.mwb_mode != self.settings.mwb_mode;
             if *settings != *self.settings {
                 if settings.mouse_mode != self.settings.mouse_mode
                     || settings.keyboard_mode != self.settings.keyboard_mode
                 {
                     self.source_modes_revision += 1;
                 }
-                if settings.mouse_mode != self.settings.mouse_mode {
+                if settings.mouse_mode != self.settings.mouse_mode || mwb_changed {
                     self.flush_motion_for(crate::diagnostics::handoff::FlushReason::FrequencyChanged, None);
                 }
                 if self.budget.frequency() != settings.event_frequency {
@@ -440,6 +569,9 @@ impl Driver {
                 }
             }
             self.settings = settings;
+            if mwb_changed {
+                self.apply_mwb_mode();
+            }
             let relative = self.adapter.router().game_mode().active
                 && !self.adapter.router().has_pointer_focus()
                 && !self.adapter.router().paused()
@@ -452,6 +584,7 @@ impl Driver {
         }
         let environment = self.snapshots.environment.load();
         if !Arc::ptr_eq(&environment, &self.environment) {
+            any_changed = true;
             if environment.game_detected != self.environment.game_detected {
                 self.adapter
                     .router_mut()
@@ -479,8 +612,14 @@ impl Driver {
                     .router_mut()
                     .set_paused(self.paused || environment.system_sleeping || !self.controllable);
             }
+            let login_changed = environment.login_desktop != self.environment.login_desktop
+                || environment.require_unlocked_session != self.environment.require_unlocked_session;
             self.environment = environment;
+            if login_changed {
+                self.sync_keyboard_session();
+            }
         }
+        any_changed
     }
     fn sync_layout(&mut self, force: bool) {
         let mut online = BTreeSet::from([self.local]);
@@ -727,6 +866,8 @@ impl Driver {
             return;
         }
         pair.local_fence = None;
+        pair.tx_motion = Default::default();
+        pair.rx_motion.reset();
         pair.attached = false;
         pair.releasing = true;
         if let Some(trace) = &self.inject.trace {
@@ -810,16 +951,14 @@ impl Driver {
             }
         }
         let stream = match which {
-            Which::Outbound => self
-                .pairs
-                .get_mut(&peer)
-                .and_then(|p| p.outbound.take())
-                .map(|p| p.0.id()),
-            Which::Inbound => self
-                .pairs
-                .get_mut(&peer)
-                .and_then(|p| p.inbound.take())
-                .map(|p| p.0.id()),
+            Which::Outbound => self.pairs.get_mut(&peer).and_then(|p| {
+                p.tx_motion = Default::default();
+                p.outbound.take().map(|p| p.0.id())
+            }),
+            Which::Inbound => self.pairs.get_mut(&peer).and_then(|p| {
+                p.rx_motion.reset();
+                p.inbound.take().map(|p| p.0.id())
+            }),
         };
         let Some(stream) = stream else {
             return;
@@ -937,7 +1076,7 @@ impl Driver {
                     .push_in_epoch(self.input_safety, InjectItem::OwnerBegin(failures.clone()));
                 routing.accept_contacts = accept_contacts;
                 self.snapshots.settings.publish(routing);
-                self.refresh();
+                let _ = self.refresh();
                 if explicit_game_selection {
                     self.adapter.router_mut().restore_game_preference();
                 }
@@ -975,6 +1114,7 @@ impl Driver {
                 }
                 self.revoke_lock();
                 self.update_hold = Some((generation, Instant::now() + Duration::from_secs(30)));
+                self.apply_mwb_mode();
                 // Reuse the ordinary pause teardown out of band so a pending
                 // native drag/source continuation cannot hold the release fence.
                 self.inject.backend().set_input_paused(true);
@@ -999,6 +1139,7 @@ impl Driver {
                 if self.update_hold.is_some_and(|(old, _)| old == generation) {
                     self.update_hold = None;
                     self.update_committed = false;
+                    self.apply_mwb_mode();
                     self.inject.backend().set_input_paused(self.paused);
                     self.adapter
                         .router_mut()
@@ -1020,6 +1161,7 @@ impl Driver {
                     self.capture_detector = Default::default();
                 }
                 self.paused = paused;
+                self.apply_mwb_mode();
                 self.inject
                     .backend()
                     .set_input_paused(paused || self.update_hold.is_some());
@@ -1266,7 +1408,10 @@ impl Driver {
                     return;
                 }
                 self.detach(peer);
-                self.pairs.entry(peer).or_default().outbound = Some((input, motion));
+                let epoch = u64::from(input.id().tag.ordinal).max(1);
+                let pair = self.pairs.entry(peer).or_default();
+                pair.tx_motion.reset(epoch);
+                pair.outbound = Some((input, motion));
                 self.adapter
                     .router_mut()
                     .set_touchpad_contacts(self.inject.backend().touchpad_contacts());
@@ -1286,6 +1431,7 @@ impl Driver {
             InputCommand::OutboundGone { peer } => {
                 if let Some(pair) = self.pairs.get_mut(&peer) {
                     pair.outbound = None;
+                    pair.tx_motion = Default::default();
                 }
                 self.motion = self.motion.take().filter(|m| m.peer != peer);
                 self.detach(peer);
@@ -1313,6 +1459,7 @@ impl Driver {
                 }
                 let pair = self.pairs.entry(peer).or_default();
                 pair.lookahead = None;
+                pair.rx_motion.reset();
                 pair.inbound = Some((input, motion));
                 pair.opening = 0;
                 pair.os = Some(peer_os);
@@ -1324,7 +1471,9 @@ impl Driver {
                     .and_then(|p| p.inbound.as_ref())
                     .is_some_and(|p| p.0.id() == stream)
                 {
-                    self.pairs.get_mut(&peer).unwrap().inbound = None;
+                    let pair = self.pairs.get_mut(&peer).unwrap();
+                    pair.inbound = None;
+                    pair.rx_motion.reset();
                     self.detach(peer);
                     self.adapter.clear_received(peer);
                 }
@@ -1511,12 +1660,14 @@ impl Driver {
             InputCommand::SendMessage { peer, stream, message } => {
                 if self.current_outbound(peer, stream) {
                     self.flush_motion_for(crate::diagnostics::handoff::FlushReason::AttachmentBarrier, Some(peer));
+                    self.flush_tx_motion_barrier(peer);
                     self.post_wire(peer, message);
                 }
             }
             InputCommand::Stop => {
                 if !self.stopping {
                     self.stopping = true;
+                    self.apply_mwb_mode();
                     self.declarations.clear();
                     for peer in self.pairs.keys().copied().collect::<Vec<_>>() {
                         self.detach(peer);
@@ -1756,6 +1907,9 @@ impl Driver {
             Message::TimedInput { time, input } => (Message::Input(input), Some(time)),
             message => (message, None),
         };
+        let Some(message) = self.decode_motion_datagram(peer, message, lossy) else {
+            return;
+        };
         let source = crate::diagnostics::keyboard::message_source(peer, &message).unwrap_or(peer);
         let remote_input = matches!(
             &message,
@@ -1778,8 +1932,20 @@ impl Driver {
             None
         };
         if lossy {
+            let before_claim = self.adapter.router().focus_claim();
+            let before_game = self.adapter.router().game_mode().active;
+            let pure_motion = is_pure_motion_message(&message);
             self.cursor_inbound(peer, message, Some(source));
-            self.outputs(Some(source));
+            let origin = if pure_motion
+                && self.adapter.router().focus_claim() == before_claim
+                && self.adapter.router().game_mode().active == before_game
+                && !self.adapter.router().dnd_pointer_active()
+            {
+                OutputOrigin::RemoteMotion
+            } else {
+                OutputOrigin::Other
+            };
+            self.outputs_with_origin(Some(source), ModeDispatch::Queued, origin);
         } else {
             self.message(peer, message);
         }
@@ -2027,6 +2193,9 @@ impl Driver {
             crate::auto_unlock::record_flow_diagnostic(1, incoming_epoch.unwrap_or_default(), 0);
             self.refresh_session_lock_before_focus_enter();
         }
+        let before_claim = self.adapter.router().focus_claim();
+        let before_game = self.adapter.router().game_mode().active;
+        let pure_motion = attached && !self.paused && opening >= opening_len && is_pure_motion_message(&message);
         self.cursor_inbound(peer, message, source);
         if let Some(epoch) = incoming_epoch {
             let focus = self.adapter.router().focus();
@@ -2057,7 +2226,16 @@ impl Driver {
                 }
             }
         }
-        self.outputs(source);
+        let origin = if pure_motion
+            && self.adapter.router().focus_claim() == before_claim
+            && self.adapter.router().game_mode().active == before_game
+            && !self.adapter.router().dnd_pointer_active()
+        {
+            OutputOrigin::RemoteMotion
+        } else {
+            OutputOrigin::Other
+        };
+        self.outputs_with_origin(source, ModeDispatch::Queued, origin);
         self.attach(peer);
     }
     fn outputs(&mut self, from: Option<DeviceId>) {
@@ -2141,6 +2319,7 @@ impl Driver {
             // Router recognizes the hotkey before returning its cleanup batch. Publish
             // offline before handing any of that batch's native releases to injection.
             self.paused = true;
+            self.apply_mwb_mode();
             self.revoke_lock();
             self.inject.backend().set_input_paused(true);
             self.inject.suspend();
@@ -2173,10 +2352,8 @@ impl Driver {
         self.snapshots
             .priority
             .set_input(!self.paused && self.update_hold.is_none() && self.adapter.router().forwarding_input());
-        // A plain local delta changes cursor coordinates, which are not in the
-        // heartbeat. Keep all stateful callbacks, polls and reliable posts on
-        // the refresh path, including a safety transition or closed writer.
-        if origin == OutputOrigin::LocalMotion
+        // A plain local delta or idle tick with no outputs changes no heartbeat state.
+        if matches!(origin, OutputOrigin::LocalMotion | OutputOrigin::IdleTick)
             && outputs.is_empty()
             && self
                 .pairs
@@ -2186,6 +2363,10 @@ impl Driver {
         {
             return;
         }
+        let skip_heartbeat_refresh = !emergency
+            && releases.is_empty()
+            && origin == OutputOrigin::RemoteMotion
+            && outputs.iter().all(is_pure_motion_output);
         let immediate_modes = dispatch != ModeDispatch::Queued && self.snapshots.mode_switch_in_callback;
         let mut queued_modes = QueuedModes::default();
         // Record only mode boundaries. An ordinary motion does not read the trace switch.
@@ -2337,6 +2518,15 @@ impl Driver {
         if emergency {
             self.notices.post(InputNotice::EmergencyPause);
         }
+        if skip_heartbeat_refresh
+            && self
+                .pairs
+                .values()
+                .all(|pair| pair.outbound.as_ref().is_none_or(|(stream, _)| !stream.is_closed()))
+            && self.inject.backend().input_safety().accepts(self.input_safety)
+        {
+            return;
+        }
         let peers: Vec<_> = self.pairs.keys().copied().collect();
         for peer in peers {
             self.refresh_heartbeat(peer);
@@ -2463,6 +2653,7 @@ impl Driver {
             && let Some((head, tail)) = self.declarations.get(&None).and_then(|d| d.for_notice(notice))
         {
             self.flush_motion_for(crate::diagnostics::handoff::FlushReason::AttachmentBarrier, Some(peer));
+            self.flush_tx_motion_barrier(peer);
             self.post_wire(peer, head.clone());
             if self.current_outbound(peer, stream) {
                 let _ = self.main.send(MainCommand::Attachment {
@@ -2495,6 +2686,42 @@ impl Driver {
             self.flush_motion_for(crate::diagnostics::handoff::FlushReason::TargetChanged, Some(peer));
         }
         if let Message::Input(InputMsg::Motion { seq, dx, dy }) = message {
+            if self.mwb_mode_enabled() {
+                self.budget.set_backpressure(0, self.now);
+                if self.motion.is_some() {
+                    self.flush_motion_for(crate::diagnostics::handoff::FlushReason::Due, None);
+                }
+                if let Some(epoch) = self.pairs.get_mut(&peer).and_then(|p| p.first_motion_epoch.take()) {
+                    let token = TimingToken { epoch, sequence: seq };
+                    let event = TimingEvent::new(TimingStage::MotionPacing, token);
+                    handoff_timing::emit(event);
+                }
+                self.send_desktop_motion(peer, None, seq, dx, dy, time);
+                return;
+            }
+            if self.budget.frequency() == crate::api::EventFrequency::Unlimited
+                && let Some(pair) = self.pairs.get_mut(&peer)
+                && let Some((outbound, datagram)) = pair.outbound.as_ref()
+            {
+                let pending = outbound.pending_len();
+                let dgram_dropped = datagram.as_ref().is_some_and(|d| {
+                    let cur = d.dropped();
+                    if cur > pair.datagram_drops {
+                        pair.datagram_drops = cur;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                let level = if pending > 96 {
+                    2
+                } else if pending > 32 || dgram_dropped {
+                    1
+                } else {
+                    0
+                };
+                self.budget.set_backpressure(level, self.now);
+            }
             let due = self.budget.ready_at(self.now);
             let crossing = self
                 .pairs
@@ -2518,11 +2745,7 @@ impl Driver {
                 });
             if self.motion.is_none() && due <= self.now {
                 self.budget.consume(self.now);
-                self.post(
-                    peer,
-                    timed(Message::Input(InputMsg::Motion { seq, dx, dy }), time),
-                    false,
-                );
+                self.send_desktop_motion(peer, None, seq, dx, dy, time);
             } else {
                 if let Some(motion) = &mut self.motion {
                     if crossing.is_some() {
@@ -2565,11 +2788,157 @@ impl Driver {
                     self.flush_motion();
                 }
             }
+        } else if let Message::Input(InputMsg::Forwarded {
+            origin: boot,
+            hops,
+            msg,
+        }) = &message
+            && let InputMsg::Motion { seq, dx, dy } = **msg
+            && self.pair_uses_motion_datagram(peer)
+        {
+            if self.motion.is_some() {
+                self.flush_motion_for(crate::diagnostics::handoff::FlushReason::OrderingBarrier, Some(peer));
+            }
+            self.send_desktop_motion(peer, Some((*boot, *hops)), seq, dx, dy, time);
         } else {
             self.flush_motion_for(crate::diagnostics::handoff::FlushReason::OrderingBarrier, Some(peer));
             let datagram = valid_datagram(&message);
+            if !datagram {
+                self.flush_tx_motion_barrier(peer);
+            }
             self.post(peer, timed(message, time), datagram);
         }
+    }
+    fn pair_uses_motion_datagram(&self, peer: DeviceId) -> bool {
+        self.pairs.get(&peer).is_some_and(|pair| {
+            pair.admission
+                .as_ref()
+                .is_some_and(wire::PeerAdmission::motion_datagram)
+                && pair.outbound.as_ref().is_some_and(|(_, dgram)| dgram.is_some())
+        })
+    }
+    fn fold_tx_motion(
+        &mut self,
+        peer: DeviceId,
+        origin: Option<(oink_foundation::session::Boot, u8)>,
+        dx: f64,
+        dy: f64,
+        time: Option<CaptureTime>,
+    ) {
+        if self
+            .pairs
+            .get(&peer)
+            .is_some_and(|pair| pair.tx_motion.seq > 0 && pair.tx_motion.origin != origin)
+        {
+            self.flush_tx_motion_barrier(peer);
+        }
+        let Some(pair) = self.pairs.get_mut(&peer) else {
+            return;
+        };
+        let tx = &mut pair.tx_motion;
+        if tx.epoch == 0 {
+            tx.reset(1);
+        }
+        tx.origin = origin;
+        tx.seq += 1;
+        tx.sum_x += dx;
+        tx.sum_y += dy;
+        tx.last_time = time;
+        tx.tail_deadline = Some(self.now + MOTION_DATAGRAM_TAIL_TIMEOUT);
+    }
+    fn send_desktop_motion(
+        &mut self,
+        peer: DeviceId,
+        origin: Option<(oink_foundation::session::Boot, u8)>,
+        seq: u64,
+        dx: f64,
+        dy: f64,
+        time: Option<CaptureTime>,
+    ) {
+        if !self.pair_uses_motion_datagram(peer) {
+            let msg = wrap_motion_origin(InputMsg::Motion { seq, dx, dy }, origin);
+            self.post(peer, timed(Message::Input(msg), time), false);
+            return;
+        }
+        self.fold_tx_motion(peer, origin, dx, dy, time);
+        let Some(pair) = self.pairs.get(&peer) else {
+            return;
+        };
+        let tx = &pair.tx_motion;
+        let msg = wrap_motion_origin(
+            InputMsg::MotionDatagram {
+                epoch: tx.epoch,
+                generation: tx.generation,
+                seq: tx.seq,
+                x: tx.sum_x,
+                y: tx.sum_y,
+            },
+            origin,
+        );
+        self.post(peer, timed(Message::Input(msg), time), true);
+    }
+    fn flush_tx_motion_barrier(&mut self, peer: DeviceId) {
+        let barrier = self.pairs.get_mut(&peer).and_then(|pair| {
+            if pair.tx_motion.seq == 0 || pair.outbound.is_none() {
+                pair.tx_motion.tail_deadline = None;
+                return None;
+            }
+            let tx = &mut pair.tx_motion;
+            tx.seq += 1;
+            let msg = wrap_motion_origin(
+                InputMsg::MotionDatagram {
+                    epoch: tx.epoch,
+                    generation: tx.generation,
+                    seq: tx.seq,
+                    x: tx.sum_x,
+                    y: tx.sum_y,
+                },
+                tx.origin,
+            );
+            let time = tx.last_time;
+            tx.generation = tx.generation.saturating_add(1);
+            tx.seq = 0;
+            tx.sum_x = 0.0;
+            tx.sum_y = 0.0;
+            tx.origin = None;
+            tx.last_time = None;
+            tx.tail_deadline = None;
+            Some(timed(Message::Input(msg), time))
+        });
+        if let Some(msg) = barrier {
+            self.post(peer, msg, false);
+        }
+    }
+    fn decode_motion_datagram(&mut self, peer: DeviceId, message: Message, lossy: bool) -> Option<Message> {
+        if !self.adapter.attached(peer) {
+            return Some(message);
+        }
+        let (origin, epoch, generation, seq, x, y) = match &message {
+            Message::Input(InputMsg::MotionDatagram {
+                epoch,
+                generation,
+                seq,
+                x,
+                y,
+            }) => (None, *epoch, *generation, *seq, *x, *y),
+            Message::Input(InputMsg::Forwarded { origin, hops, msg }) => match msg.as_ref() {
+                InputMsg::MotionDatagram {
+                    epoch,
+                    generation,
+                    seq,
+                    x,
+                    y,
+                } => (Some((*origin, *hops)), *epoch, *generation, *seq, *x, *y),
+                _ => return Some(message),
+            },
+            _ => return Some(message),
+        };
+        let pair = self.pairs.get_mut(&peer)?;
+        let (seq, dx, dy) = pair.rx_motion.accept(epoch, generation, seq, x, y, lossy)?;
+        Some(Message::Input(wrap_motion_origin(
+            InputMsg::Motion { seq, dx, dy },
+            origin,
+        )))
     }
     fn flush_motion(&mut self) {
         self.flush_motion_for(crate::diagnostics::handoff::FlushReason::Due, None);
@@ -2603,18 +2972,19 @@ impl Driver {
                     reason,
                 );
             }
-            self.post(
-                motion.peer,
-                timed(
-                    Message::Input(InputMsg::Motion {
-                        seq: motion.sequence,
-                        dx: motion.dx,
-                        dy: motion.dy,
-                    }),
-                    motion.time,
-                ),
-                false,
-            );
+            use crate::diagnostics::handoff::FlushReason;
+            if matches!(
+                reason,
+                FlushReason::OrderingBarrier | FlushReason::AttachmentBarrier | FlushReason::TargetChanged
+            ) && self.pair_uses_motion_datagram(motion.peer)
+            {
+                self.fold_tx_motion(motion.peer, None, motion.dx, motion.dy, motion.time);
+                if matches!(reason, FlushReason::TargetChanged) {
+                    self.flush_tx_motion_barrier(motion.peer);
+                }
+            } else {
+                self.send_desktop_motion(motion.peer, None, motion.sequence, motion.dx, motion.dy, motion.time);
+            }
             self.budget.consume(self.now);
         }
     }
@@ -2642,6 +3012,7 @@ impl Driver {
             .chain(self.cursor.pending.as_ref().and_then(|p| p.retry))
             .chain(self.cursor.read_deadline())
             .chain(self.motion.as_ref().map(|_| self.budget.ready_at(self.now)))
+            .chain(self.pairs.values().filter_map(|p| p.tx_motion.tail_deadline))
             .min()
     }
     fn wake_if_earlier(&mut self) {
@@ -2667,7 +3038,7 @@ impl Driver {
             self.fault(peer, Which::Outbound, false, StreamCode::Invalid);
             return;
         };
-        if self.post_bytes(peer, &buffer[..len], false) {
+        if self.post_bytes(peer, &buffer[..len], false, false) {
             let notice = match &message {
                 oink_protocol::v1::Message::DndNotice(notice) => crate::dnd::wire::notice_header(notice).ok(),
                 oink_protocol::v1::Message::AttachmentHead(head) => {
@@ -2718,7 +3089,8 @@ impl Driver {
             trace.control(self.local, peer, true, &message);
             trace.dnd_message(peer, true, &message);
         }
-        if self.post_bytes(peer, &buffer[..len], datagram) {
+        let preserve_heartbeat = !datagram && is_pure_motion_message(&message);
+        if self.post_bytes(peer, &buffer[..len], datagram, preserve_heartbeat) {
             if let Message::Dnd(DndMsg::Notice(notice)) = &message
                 && notice.key.offer.clip.origin == self.local
             {
@@ -2780,14 +3152,19 @@ impl Driver {
             self.fault(peer, Which::Outbound, error == PostError::Full, StreamCode::None);
         }
     }
-    fn post_bytes(&mut self, peer: DeviceId, encoded: &[u8], datagram: bool) -> bool {
+    fn post_bytes(&mut self, peer: DeviceId, encoded: &[u8], datagram: bool, preserve_heartbeat: bool) -> bool {
         let Some((stream, motion)) = self.pairs.get(&peer).and_then(|pair| pair.outbound.as_ref()) else {
             return false;
         };
         if datagram {
             return motion.as_ref().is_some_and(|motion| motion.post(encoded).is_ok());
         }
-        if let Err(error) = stream.post(encoded.to_vec()) {
+        let result = if preserve_heartbeat {
+            stream.post_preserving_heartbeat(encoded.to_vec())
+        } else {
+            stream.post(encoded.to_vec())
+        };
+        if let Err(error) = result {
             self.fault(
                 peer,
                 Which::Outbound,
@@ -2802,7 +3179,9 @@ impl Driver {
             );
             return false;
         }
-        self.refresh_heartbeat(peer);
+        if !preserve_heartbeat {
+            self.refresh_heartbeat(peer);
+        }
         true
     }
 }
@@ -2895,6 +3274,7 @@ impl CaptureLoop for Driver {
         let _ = self.shared.wake.set(wake.clone());
         self.inject.set_wake(wake);
         self.scheduler.applied = oink_foundation::realtime::read_back().ok();
+        self.apply_mwb_mode();
     }
     fn capture_available(&mut self, available: bool) {
         self.capture_fault = Some(if available {
@@ -2975,6 +3355,7 @@ impl CaptureLoop for Driver {
         }
         let router = self.adapter.router();
         let claim = router.focus_claim();
+        let before_game = router.game_mode().active;
         let local_motion = motion
             && !self.pairs.is_empty()
             && claim.1 == self.local
@@ -2982,6 +3363,11 @@ impl CaptureLoop for Driver {
             && !router.fresh_join_pending()
             && !router.dnd_pointer_active()
             && !router.pointer_buttons_held();
+        let remote_motion = motion
+            && !self.pairs.is_empty()
+            && !router.has_pointer_focus()
+            && !router.fresh_join_pending()
+            && !router.dnd_pointer_active();
         let disposition = self.adapter.router_mut().on_local_event(event, now);
         if let Some(trace) = &self.inject.trace {
             trace.finish_capture_path(
@@ -2997,6 +3383,13 @@ impl CaptureLoop for Driver {
             && self.adapter.router().focus_claim() == claim
         {
             OutputOrigin::LocalMotion
+        } else if remote_motion
+            && !self.adapter.router().has_pointer_focus()
+            && self.adapter.router().focus_claim() == claim
+            && self.adapter.router().game_mode().active == before_game
+            && !self.adapter.router().dnd_pointer_active()
+        {
+            OutputOrigin::RemoteMotion
         } else {
             OutputOrigin::Other
         };
@@ -3018,7 +3411,7 @@ impl CaptureLoop for Driver {
             self.scheduler.late_rounds += 1;
             self.scheduler.late_max = self.scheduler.late_max.max(now - due);
         }
-        self.refresh();
+        let refreshed = self.refresh();
         if (self.cursor.pending.is_none() && now >= self.clip_poll_at)
             || (self.clip_available && self.adapter.router().system_clip_recheck_pending())
         {
@@ -3097,20 +3490,54 @@ impl CaptureLoop for Driver {
                 }
             }
             let micros = self.micros();
+            let before_claim = self.adapter.router().focus_claim();
+            let before_game = self.adapter.router().game_mode().active;
             self.adapter.router_mut().tick(micros);
-            self.outputs(None);
+            let tick_origin = if !refreshed
+                && self.adapter.router().focus_claim() == before_claim
+                && self.adapter.router().game_mode().active == before_game
+            {
+                OutputOrigin::IdleTick
+            } else {
+                OutputOrigin::Other
+            };
+            self.outputs_with_origin(None, ModeDispatch::Queued, tick_origin);
             if self.motion.is_some() && self.budget.ready_at(now) <= now {
                 if let Some((token, _)) = self.motion.as_ref().and_then(|motion| motion.crossing) {
                     handoff_timing::emit(TimingEvent::new(TimingStage::MotionTimer, token));
                 }
                 self.flush_motion();
             }
+            if self
+                .pairs
+                .values()
+                .any(|pair| pair.tx_motion.tail_deadline.is_some_and(|due| now >= due))
+            {
+                let expired: Vec<_> = self
+                    .pairs
+                    .iter()
+                    .filter(|(_, pair)| pair.tx_motion.tail_deadline.is_some_and(|due| now >= due))
+                    .map(|(peer, _)| *peer)
+                    .collect();
+                for peer in expired {
+                    self.flush_tx_motion_barrier(peer);
+                }
+            }
         }
         self.trail_pointer();
         self.publish();
         self.reply_to_owners();
         if now >= self.read_back_at {
-            if oink_foundation::realtime::read_back().ok() != self.scheduler.applied {
+            if let Some(updated) = oink_foundation::realtime::sync_mmcss_priority() {
+                self.scheduler.applied = Some(updated);
+            }
+            let current = oink_foundation::realtime::read_back().ok();
+            let demoted = match (&current, &self.scheduler.applied) {
+                (Some(c), Some(a)) => c.tier != a.tier || c.native < a.native,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if demoted {
                 self.scheduler.demoted += 1;
             }
             if self.scheduler.demoted != self.shared.scheduler.load().demoted {
@@ -3148,6 +3575,11 @@ impl CaptureLoop for Driver {
 }
 impl Drop for Driver {
     fn drop(&mut self) {
+        if self.mwb_active {
+            self.mwb_active = false;
+            let _ = oink_foundation::process::set_realtime_mode(false);
+            oink_foundation::realtime::set_high_mmcss_priority(false);
+        }
         self.revoke_lock();
         #[cfg(target_os = "macos")]
         self.snapshots.priority.set_input(false);
@@ -3155,6 +3587,45 @@ impl Drop for Driver {
         self.notices.closed.store(true, Ordering::Release);
         self.notices.changed.notify_one();
         let _ = self.done.send(());
+    }
+}
+fn env_mwb_mode() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OINK_MWB_MODE").is_ok_and(|value| {
+            let v = value.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+fn wrap_motion_origin(msg: InputMsg, origin: Option<(oink_foundation::session::Boot, u8)>) -> InputMsg {
+    match origin {
+        Some((origin, hops)) => InputMsg::Forwarded {
+            origin,
+            hops,
+            msg: Box::new(msg),
+        },
+        None => msg,
+    }
+}
+fn is_pure_motion_input(input: &InputMsg) -> bool {
+    match input {
+        InputMsg::Motion { .. } | InputMsg::RelativeMotion { .. } | InputMsg::MotionDatagram { .. } => true,
+        InputMsg::Forwarded { msg, .. } => is_pure_motion_input(msg),
+        _ => false,
+    }
+}
+fn is_pure_motion_message(message: &Message) -> bool {
+    matches!(message, Message::Input(input) | Message::TimedInput { input, .. } if is_pure_motion_input(input))
+}
+fn is_pure_motion_output(output: &Output) -> bool {
+    match output {
+        Output::Send { msg, .. } => is_pure_motion_message(msg),
+        Output::Inject(
+            InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. } | InjectEvent::MoveRelative { .. },
+        ) => true,
+        Output::LocalUserActivity | Output::ResetUserIdle => true,
+        _ => false,
     }
 }
 fn opening_at(index: usize, message: &Message) -> bool {
@@ -3172,7 +3643,7 @@ fn valid_datagram(message: &Message) -> bool {
 }
 fn valid_reliable(message: &Message) -> bool {
     match message {
-        Message::Input(input) | Message::TimedInput { input, .. } => !input.is_datagram(),
+        Message::Input(input) | Message::TimedInput { input, .. } => !input.is_datagram() || input.is_motion_datagram(),
         Message::Control(_) => true,
         Message::Dnd(
             DndMsg::Caps { .. }

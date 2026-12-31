@@ -1271,6 +1271,13 @@ impl Recorder {
                 seq,
                 x,
                 y,
+            }
+            | InputMsg::MotionDatagram {
+                epoch,
+                generation,
+                seq,
+                x,
+                y,
             } => SafeInput::RelativeTotals {
                 epoch: *epoch,
                 generation: *generation,

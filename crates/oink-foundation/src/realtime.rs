@@ -92,10 +92,26 @@ pub fn read_back() -> std::io::Result<Applied> {
     platform::read_back()
 }
 
+/// Enable or disable elevated MMCSS relative priority (`AVRT_PRIORITY_HIGH`) for
+/// realtime threads on Windows (used by MWB ultra-low-latency mode).
+pub fn set_high_mmcss_priority(enabled: bool) {
+    platform::set_high_mmcss_priority(enabled);
+}
+
+/// Apply the current global MMCSS relative priority setting to the calling thread
+/// if it holds an active MMCSS registration, and return the refreshed readback.
+pub fn sync_mmcss_priority() -> Option<Applied> {
+    platform::sync_mmcss_priority()
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
     use std::io;
+    pub(super) fn set_high_mmcss_priority(_: bool) {}
+    pub(super) fn sync_mmcss_priority() -> Option<Applied> {
+        None
+    }
     const TIME_CONSTRAINT: i32 = 2;
     const USER_INTERACTIVE: u32 = 0x21;
     #[repr(C)]
@@ -190,9 +206,14 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{cell::RefCell, io};
+    use std::{
+        cell::RefCell,
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     use windows_sys::Win32::{Foundation::HANDLE, System::Threading::*};
-    struct Registration(HANDLE, ThreadRole);
+    static HIGH_MMCSS: AtomicBool = AtomicBool::new(false);
+    struct Registration(HANDLE, ThreadRole, i32);
     impl Drop for Registration {
         fn drop(&mut self) {
             // SAFETY: TLS drops this registration on the same thread that joined MMCSS.
@@ -202,6 +223,31 @@ mod platform {
         }
     }
     thread_local! { static REGISTRATION: RefCell<Option<Registration>> = const { RefCell::new(None) }; }
+    pub(super) fn set_high_mmcss_priority(enabled: bool) {
+        HIGH_MMCSS.store(enabled, Ordering::Release);
+    }
+    pub(super) fn sync_mmcss_priority() -> Option<Applied> {
+        let target = if HIGH_MMCSS.load(Ordering::Acquire) {
+            AVRT_PRIORITY_HIGH
+        } else {
+            AVRT_PRIORITY_NORMAL
+        };
+        let changed = REGISTRATION.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let reg = guard.as_mut()?;
+            if reg.2 == target {
+                return None;
+            }
+            // SAFETY: active MMCSS handle owned by this thread.
+            if unsafe { AvSetMmThreadPriority(reg.0, target) } != 0 {
+                reg.2 = target;
+                Some(())
+            } else {
+                None
+            }
+        });
+        changed.and_then(|()| read_back().ok())
+    }
     pub(super) fn apply(role: ThreadRole, tier: Tier) -> io::Result<Applied> {
         REGISTRATION.with(|slot| -> io::Result<()> {
             slot.borrow_mut().take();
@@ -223,7 +269,13 @@ mod platform {
                         if handle.is_null() {
                             return Err(io::Error::last_os_error());
                         }
-                        *slot.borrow_mut() = Some(Registration(handle, role));
+                        let mut mmcss_priority = AVRT_PRIORITY_NORMAL;
+                        if HIGH_MMCSS.load(Ordering::Acquire)
+                            && AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) != 0
+                        {
+                            mmcss_priority = AVRT_PRIORITY_HIGH;
+                        }
+                        *slot.borrow_mut() = Some(Registration(handle, role, mmcss_priority));
                     }
                 }
             }
@@ -281,7 +333,11 @@ mod platform {
                 GetThreadPriority(GetCurrentThread()),
             )
         };
-        let mmcss_role = REGISTRATION.with(|slot| slot.borrow().as_ref().map(|r| r.1));
+        let (mmcss_role, mmcss_priority) = REGISTRATION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map_or((None, None), |r| (Some(r.1), Some(r.2)))
+        });
         Ok(Applied {
             tier,
             native,
@@ -290,7 +346,7 @@ mod platform {
                 relative_priority,
                 base_priority: basic.base_priority,
                 mmcss_role,
-                mmcss_priority: mmcss_role.map(|_| 0),
+                mmcss_priority,
             },
         })
     }
@@ -299,6 +355,10 @@ mod platform {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
+    pub(super) fn set_high_mmcss_priority(_: bool) {}
+    pub(super) fn sync_mmcss_priority() -> Option<Applied> {
+        None
+    }
     pub(super) fn apply(_: ThreadRole, _: Tier) -> std::io::Result<Applied> {
         read_back()
     }

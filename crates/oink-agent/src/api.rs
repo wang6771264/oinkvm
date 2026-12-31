@@ -1068,6 +1068,9 @@ pub struct InputSettings {
     /// Windows device-local Quicker compatibility mode, default off. Never replicated.
     #[serde(default)]
     pub quicker_compat: bool,
+    /// Windows device-local MWB ultra-low-latency passthrough mode, default off. Never replicated.
+    #[serde(default)]
+    pub mwb_mode: bool,
     /// Physical source preference, persisted only by this device.
     #[serde(default = "default_true")]
     pub forward_wheel_by_lines: bool,
@@ -3244,6 +3247,7 @@ fn test_input_settings() -> InputSettings {
         forward_injected_input: true,
         take_foreground_on_leave: false,
         quicker_compat: false,
+        mwb_mode: false,
         forward_wheel_by_lines: true,
         sync_unlock_others: false,
         sync_lock_others: false,

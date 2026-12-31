@@ -146,6 +146,8 @@ pub struct InjectHandle {
     handoff_epoch: std::sync::atomic::AtomicU64,
     first_motion_epoch: std::sync::atomic::AtomicU64,
     pointer_scope: std::sync::atomic::AtomicU64,
+    async_cursor: std::sync::Arc<oink_foundation::snapshot::Snapshot<Option<cursor::AsyncSample>>>,
+    mwb_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl std::fmt::Debug for InjectHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -209,6 +211,12 @@ impl Drop for Posting<'_> {
 impl InjectHandle {
     pub(crate) fn pointer_scope(&self, scope: u64) {
         self.pointer_scope.store(scope, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn set_mwb_mode(&self, enabled: bool) {
+        self.mwb_mode.store(enabled, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn async_cursor_sample(&self) -> Option<cursor::AsyncSample> {
+        *self.async_cursor.load()
     }
     pub(crate) fn read_cursor(&self, scope: u64) -> std::sync::mpsc::Receiver<cursor::Snapshot> {
         let (reply, receive) = std::sync::mpsc::sync_channel(1);
@@ -785,6 +793,12 @@ pub(crate) fn start_with_trace(
     let backlog = backlog_trigger.clone();
     let ordinary_age = oink_foundation::pending_age::PendingAge::new(CAPACITY);
     let ordinary = ordinary_age.clone();
+    let async_cursor = std::sync::Arc::new(oink_foundation::snapshot::Snapshot::<Option<cursor::AsyncSample>>::new(
+        None,
+    ));
+    let async_cursor_pub = async_cursor.clone();
+    let mwb_mode = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mwb_mode_worker = mwb_mode.clone();
     let spawn = Box::new(move || {
         let measured = measured.clone();
         let input = input.clone();
@@ -805,6 +819,8 @@ pub(crate) fn start_with_trace(
         let producers = producers.clone();
         let backlog = backlog.clone();
         let ordinary = ordinary.clone();
+        let async_cursor_pub = async_cursor_pub.clone();
+        let mwb_mode_worker = mwb_mode_worker.clone();
         std::thread::Builder::new().name("oink-inject".into()).spawn(move || {
             if let Err(error) = native.start_injection_session() {
                 tracing::error!(%error, "injection session initialization failed");
@@ -825,6 +841,7 @@ pub(crate) fn start_with_trace(
             };
             scheduling.publish(status.clone());
             let mut read_back_at = std::time::Instant::now() + oink_foundation::realtime::READBACK_INTERVAL;
+            let mut next_async_cursor_at = std::time::Instant::now() + std::time::Duration::from_millis(50);
             let mut held = Held::default();
             let mut cursor = cursor::Ledger::default();
             let mut dnd_pending: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, bool)> = None;
@@ -896,8 +913,17 @@ pub(crate) fn start_with_trace(
                 }
                 let now = std::time::Instant::now();
                 if now >= read_back_at {
-                    if oink_foundation::realtime::read_back().ok() != applied {
-                        status.demoted += 1;
+                    if let Some(updated) = oink_foundation::realtime::sync_mmcss_priority() {
+                        status.applied = Some(updated);
+                    } else if let Ok(current) = oink_foundation::realtime::read_back() {
+                        let demoted = status
+                            .applied
+                            .is_some_and(|a| current.tier != a.tier || current.native < a.native);
+                        if demoted {
+                            status.demoted += 1;
+                        } else {
+                            status.applied = Some(current);
+                        }
                     }
                     scheduling.publish(status.clone());
                     read_back_at = now + oink_foundation::realtime::READBACK_INTERVAL;
@@ -1043,6 +1069,7 @@ pub(crate) fn start_with_trace(
                     InjectItem::LocalUnlock(job) => job.run(),
                     InjectItem::CursorRead { scope, reply } => {
                         let _ = reply.try_send(cursor.sample(native.as_ref(), scope));
+                        next_async_cursor_at = std::time::Instant::now() + std::time::Duration::from_millis(50);
                         if let Some(wake) = input_wake.get() {
                             wake();
                         }
@@ -1084,9 +1111,14 @@ pub(crate) fn start_with_trace(
                             // both platforms; discarded events never reach its accumulator.
                         }
                         let cursor_before =
-                            matches!(event, InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. })
-                                .then(|| native.cursor_position().ok())
-                                .flatten();
+                            matches!(event, InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. }).then(
+                                || {
+                                    cursor
+                                        .last_target(queued.pointer_scope)
+                                        .or_else(|| native.cursor_position().ok())
+                                },
+                            )
+                            .flatten();
                         let result = oink_input::source_time::with_injection_source(source, || {
                             if matches!(event, InjectEvent::Gesture(_))
                                 && input_trace.as_ref().is_some_and(|t| t.enabled())
@@ -1101,6 +1133,20 @@ pub(crate) fn start_with_trace(
                         }
                         let success = result.is_ok();
                         cursor.posted(native.as_ref(), queued.pointer_scope, &event, cursor_before, success);
+                        // Periodic non-blocking cursor/clip readback for on-demand async
+                        // reconciliation without stalling continuous pointer motion.
+                        if success
+                            && !mwb_mode_worker.load(std::sync::atomic::Ordering::Acquire)
+                            && matches!(event, InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. })
+                            && called >= next_async_cursor_at
+                        {
+                            next_async_cursor_at = called + std::time::Duration::from_millis(50);
+                            let snapshot = cursor.sample(native.as_ref(), queued.pointer_scope);
+                            async_cursor_pub.publish(Some(cursor::AsyncSample {
+                                scope: queued.pointer_scope,
+                                snapshot,
+                            }));
+                        }
                         if queued.first_motion {
                             handoff_timing::native(Stage::FirstMotionCompleted, u32::from(!success));
                         }
@@ -1323,6 +1369,8 @@ pub(crate) fn start_with_trace(
         handoff_epoch: std::sync::atomic::AtomicU64::new(0),
         first_motion_epoch: std::sync::atomic::AtomicU64::new(0),
         pointer_scope: std::sync::atomic::AtomicU64::new(0),
+        async_cursor,
+        mwb_mode,
     })
 }
 

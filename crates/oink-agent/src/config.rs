@@ -991,6 +991,31 @@ mod tests {
     }
 
     #[test]
+    fn mwb_mode_defaults_off_and_stays_device_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AgentConfig::load_from(dir.path()).unwrap();
+        config.save().unwrap();
+        assert!(!config.settings.routing.mwb_mode);
+        for enabled in [true, false] {
+            config
+                .update_local(&serde_json::json!({"routing":{"mwb_mode":enabled}}), |s| {
+                    s.routing.mwb_mode = enabled
+                })
+                .unwrap();
+            let reloaded = AgentConfig::load_from(dir.path()).unwrap();
+            assert_eq!(reloaded.settings.routing.mwb_mode, enabled);
+            assert!(
+                reloaded.settings.routing.forward_injected_input,
+                "do not pin sibling defaults"
+            );
+            let mut raw = stored(dir.path());
+            assert_eq!(raw["local"]["routing"]["mwb_mode"], enabled);
+            raw.as_object_mut().unwrap().remove("local");
+            assert!(!raw.to_string().contains("mwb_mode"));
+        }
+    }
+
+    #[test]
     fn trail_choice_upgrades_from_the_old_switch_and_downgrades_to_it() {
         // Files written by 0.3.7 carry only the switch.
         for on in [true, false] {

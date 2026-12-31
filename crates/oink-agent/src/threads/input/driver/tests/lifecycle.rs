@@ -144,7 +144,7 @@ fn cancelled_writer_post_before_close_event_preserves_cause() {
     // input task has not yet delivered StreamClosed. A native post sees Closed
     // first; its fault notice must not turn that same cancellation into failure.
     read.cancel();
-    assert!(!h.driver.post_bytes(peer(), &encoded, false));
+    assert!(!h.driver.post_bytes(peer(), &encoded, false, false));
     let faults: Vec<_> = std::iter::from_fn(|| h.driver.notices.take())
         .filter_map(|notice| match notice {
             InputNotice::Fault { which, code, .. } => Some((which, code)),

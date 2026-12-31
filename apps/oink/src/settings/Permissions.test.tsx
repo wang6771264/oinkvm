@@ -116,6 +116,30 @@ it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-off Quicker
   expect(mac.container.querySelector('[data-item="quickerCompat"]')).toBeNull();
   expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='quickerCompat')).toBe(false);
 });
+it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('shows default-off MWB mode only on Windows in %s', language => {
+  setLanguage(language);
+  const set=vi.fn();
+  const {container,unmount}=render(view(initial,'',vi.fn(),undefined,'win',{...prefs,set}));
+  const row=container.querySelector<HTMLElement>('[data-item="mwbMode"]')!;
+  expect(row).not.toBeNull();
+  expect(row.previousElementSibling?.getAttribute('data-item')).toBe('quickerCompat');
+  const control=within(row).getByRole('switch') as HTMLInputElement;
+  expect(control.checked).toBe(false);
+  fireEvent.click(control);
+  expect(set).toHaveBeenCalledExactlyOnceWith('mwbMode',true);
+  const item=sectionsFor('win').flatMap(section=>section.items).find(item=>item.id==='mwbMode')!;
+  if(language==='en') {
+    expect(item.label).toBe('Ultra-low-latency passthrough (MWB Mode)');
+  } else if(language==='zh-Hans') {
+    expect(item.label).toBe('极速直通模式（MWB Mode）');
+  } else expect(item.desc).not.toBe('提升后台进程与调度优先级，跳过连续移动对账并严格 1:1 透传指针移动以逼近原生手感');
+  const found=searchSections('win','MWB').get('input');
+  expect(found==='all'||found?.has('mwbMode')).toBe(true);
+  unmount();
+  const mac=render(view());
+  expect(mac.container.querySelector('[data-item="mwbMode"]')).toBeNull();
+  expect(sectionsFor('mac').flatMap(section=>section.items).some(item=>item.id==='mwbMode')).toBe(false);
+});
 it.each(['en','ja','ko','zh-Hans','zh-Hant','pt-BR'])('offers crossing resistance below the corner block and names the current escape key in %s', language => {
   setLanguage(language);
   const shown=(platform: Platform, lockEscape: {on:boolean;keys:string}) => {

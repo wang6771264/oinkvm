@@ -203,6 +203,7 @@ impl QueueSpec {
     pub const fn datagram(kind: StreamKind) -> Self {
         match kind {
             StreamKind::Audio => Self::new(64, 64),
+            StreamKind::Input => Self::new(32, 64),
             StreamKind::Diagnostics => Self::new(16, 64),
             _ => Self::new(8, 64),
         }

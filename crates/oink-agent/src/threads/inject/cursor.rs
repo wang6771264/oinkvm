@@ -13,6 +13,11 @@ pub struct Snapshot {
     pub clip: Option<Option<Rect>>,
     pub read_us: u64,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncSample {
+    pub scope: u64,
+    pub snapshot: Snapshot,
+}
 #[derive(Default)]
 pub(super) struct Ledger {
     sequence: u64,
@@ -22,6 +27,13 @@ impl Ledger {
     pub fn clear(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
         self.expected = None;
+    }
+    /// Reuse the last submitted absolute endpoint as the next move's `before`
+    /// baseline, avoiding a redundant `cursor_position()` syscall/IPC on every move.
+    pub fn last_target(&self, scope: u64) -> Option<Point> {
+        self.expected
+            .filter(|expected| expected.scope == scope)
+            .map(|expected| expected.target)
     }
     pub fn posted(
         &mut self,

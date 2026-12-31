@@ -75,6 +75,16 @@ impl SendStream {
     pub fn post(&self, encoded: impl Into<Vec<u8>>) -> Result<(), PostError> {
         self.queue.post(encoded.into(), self.id.tag.kind.max_message())
     }
+    /// Queue a state-neutral pointer motion frame without clearing the current
+    /// held-state heartbeat snapshot (avoids per-move CBOR re-encoding).
+    pub fn post_preserving_heartbeat(&self, encoded: impl Into<Vec<u8>>) -> Result<(), PostError> {
+        self.queue
+            .post_preserving_heartbeat(encoded.into(), self.id.tag.kind.max_message())
+    }
+    /// Current queued message count waiting for the network owner.
+    pub fn pending_len(&self) -> usize {
+        self.queue.len()
+    }
 }
 
 /// Reader end of a reliable stream the peer opened. Owned by exactly one thread.
@@ -203,6 +213,10 @@ impl DatagramSend {
             return Err(DatagramError::TooLarge);
         }
         self.queue.post_lossy(encoded)
+    }
+    /// Total datagrams dropped locally due to send-queue pressure.
+    pub fn dropped(&self) -> u64 {
+        self.queue.dropped.load(Ordering::Relaxed)
     }
 }
 

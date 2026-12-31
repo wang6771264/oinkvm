@@ -21,6 +21,9 @@ impl PeerAdmission {
     pub fn relative(&self) -> bool {
         self.agreement.contains("oink.input.relative/1")
     }
+    pub fn motion_datagram(&self) -> bool {
+        self.agreement.contains("oink.input.motion-datagram/1")
+    }
     pub fn drag(&self) -> bool {
         self.agreement.contains("oink.drag/1")
     }
@@ -165,6 +168,7 @@ fn input_supported(input: &InputMsg, peer: &PeerAdmission) -> bool {
     let capability = match input {
         InputMsg::Forwarded { msg, .. } => return input_supported(msg, peer),
         InputMsg::RelativeMotion { .. } => "oink.input.relative/1",
+        InputMsg::MotionDatagram { .. } => "oink.input.motion-datagram/1",
         InputMsg::Gesture { .. } => "oink.input.gestures/1",
         InputMsg::TouchpadContacts(_) => "oink.input.contacts/1",
         InputMsg::Scroll {

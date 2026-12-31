@@ -135,6 +135,7 @@ pub const CAPABILITIES: &[&str] = &[
     "oink.input.lock-remote-windows/1",
     "oink.auto-unlock.sync/1",
     "oink.sync-lock/1",
+    "oink.input.motion-datagram/1",
 ];
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Stream {

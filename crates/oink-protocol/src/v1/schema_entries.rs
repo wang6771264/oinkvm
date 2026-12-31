@@ -166,6 +166,7 @@ dto_schemas! {
     InputKeyRepeat,
     InputLifecycle,
     InputMotion,
+    InputMotionDatagram,
     InputRelativeMotion,
     InputScroll,
     InputTouchpadContacts,

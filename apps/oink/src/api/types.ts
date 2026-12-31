@@ -213,6 +213,8 @@ export interface InputSettings {
   take_foreground_on_leave: boolean;
   /** Windows device-local Quicker compatibility mode (remote mouse buttons injected untagged). */
   quicker_compat?: boolean;
+  /** Windows device-local MWB ultra-low-latency passthrough mode. */
+  mwb_mode?: boolean;
   /** Device-local: unlock group devices with automatic unlock when this one is unlocked. */
   sync_unlock_others?: boolean;
   sync_lock_others?: boolean;

@@ -1,12 +1,61 @@
 use super::*;
 use crate::wire::{Command, ErrorStage, FRAME_SIZE, REPLY_SIZE, Reply, Request};
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{Pipes::*, RemoteDesktop::*, StationsAndDesktops::*},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const TAG: usize = 0x4F49_4E4B;
+/// Hot-path TTL for WTSQueryUserToken account verification and OpenInputDesktop reuse.
+/// Physical console session ID (WTSGetActiveConsoleSessionId) is still checked on every frame
+/// in nanoseconds without RPC, and broker stop events immediately terminate retired helpers.
+const ACCOUNT_CACHE_TTL: Duration = Duration::from_millis(250);
+const DESKTOP_CACHE_TTL: Duration = Duration::from_millis(250);
+
+struct AccountCache {
+    id: u32,
+    account: crate::console_policy::Account,
+    source: Option<crate::prelogin_route::Source>,
+    started: Instant,
+    verified_ms: AtomicU64,
+}
+impl AccountCache {
+    fn new(id: u32, account: crate::console_policy::Account, source: Option<crate::prelogin_route::Source>) -> Self {
+        Self {
+            id,
+            account,
+            source,
+            started: Instant::now(),
+            verified_ms: AtomicU64::new(0),
+        }
+    }
+    fn check(&self, force: bool) -> bool {
+        // SAFETY: read-only kernel shared-memory active console session query (~5ns, no RPC).
+        if unsafe { WTSGetActiveConsoleSessionId() } != self.id {
+            self.verified_ms.store(0, Ordering::Release);
+            return false;
+        }
+        let now_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64 + 1;
+        if !force {
+            let prev = self.verified_ms.load(Ordering::Acquire);
+            if prev != 0 && now_ms.saturating_sub(prev) < ACCOUNT_CACHE_TTL.as_millis() as u64 {
+                return true;
+            }
+        }
+        let valid =
+            console::matches_account(self.id, &self.account) && self.source.as_ref().is_none_or(console::source_current);
+        self.verified_ms.store(if valid { now_ms } else { 0 }, Ordering::Release);
+        valid
+    }
+}
 struct Desktop {
     handle: HDESK,
     name: String,
@@ -53,6 +102,7 @@ fn open_desktop() -> io::Result<Desktop> {
 #[derive(Default)]
 struct Injector {
     desktop: Option<Desktop>,
+    desktop_checked_at: Option<Instant>,
     held: BTreeMap<(u16, u16), Command>,
     pending: BTreeMap<String, BTreeMap<(u16, u16), Command>>,
     cleanup_required: bool,
@@ -221,7 +271,9 @@ impl Injector {
     }
     fn attach(&mut self) -> io::Result<()> {
         let next = open_desktop()?;
+        let now = Instant::now();
         if self.desktop.as_ref().is_some_and(|d| d.name == next.name) {
+            self.desktop_checked_at = Some(now);
             return if self.cleanup_required { self.release() } else { Ok(()) };
         }
         // Try releases on the old desktop, but an inactive desktop may reject SendInput.
@@ -240,8 +292,16 @@ impl Injector {
         self.held = self.pending.remove(&next.name).unwrap_or_default();
         self.held.extend(old_held);
         self.desktop = Some(next);
+        self.desktop_checked_at = Some(now);
         self.release()?;
         Ok(())
+    }
+    fn desktop_fresh(&self) -> bool {
+        self.desktop.is_some()
+            && !self.cleanup_required
+            && self
+                .desktop_checked_at
+                .is_some_and(|at| at.elapsed() < DESKTOP_CACHE_TTL)
     }
     fn apply(&mut self, cmd: Command, stage: &mut ErrorStage) -> io::Result<()> {
         if cmd == Command::Release {
@@ -253,6 +313,21 @@ impl Injector {
         // its recorded point on a newly active credential desktop.
         if matches!(cmd, Command::DragRelease { .. }) && open_desktop()?.name != "Default" {
             return Err(denied());
+        }
+        // High-frequency pointer commands carry no held-input ledger. Reuse the
+        // attached HDESK within DESKTOP_CACHE_TTL and re-attach on any OS failure
+        // (e.g. UAC / Winlogon desktop switch).
+        let fast_pointer = matches!(
+            cmd,
+            Command::Move { .. } | Command::MoveRelative { .. } | Command::Position
+        );
+        if fast_pointer && self.desktop_fresh() {
+            *stage = ErrorStage::Inject;
+            if send(cmd).is_ok() {
+                return Ok(());
+            }
+            *stage = ErrorStage::Desktop;
+            self.desktop_checked_at = None;
         }
         self.attach()?;
         *stage = ErrorStage::Inject;
@@ -344,8 +419,8 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
             security::grant_token_query(sid)?;
         }
     }
-    let current = || console::matches_account(id, &account) && route.as_ref().is_none_or(console::source_current);
-    if !current() {
+    let account_cache = Arc::new(AccountCache::new(id, account.clone(), route.clone()));
+    if !account_cache.check(true) {
         // Token creation can race helper startup at logon. No input has been
         // admitted, so retirement is clean and must not latch a release failure.
         return Ok(());
@@ -395,8 +470,7 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
     let native_priority = priority.clone();
     let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let native_released = released.clone();
-    let native_account = account.clone();
-    let native_source = route.clone();
+    let native_account_cache = account_cache.clone();
     let mut workers = crate::helper::Server::new(
         move || {
             let applied = oink_foundation::realtime::apply(
@@ -408,9 +482,10 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
                 id,
                 injector: Injector::default(),
                 priority: native_priority,
+                cached_priority: applied.native,
+                next_priority_read: Instant::now() + oink_foundation::realtime::READBACK_INTERVAL,
                 released: native_released,
-                account: native_account,
-                source: native_source,
+                account_cache: native_account_cache,
             })
         },
         move || Ordinary {
@@ -460,7 +535,7 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
                 Some(expected) => super::prelogin_peer::peer(pipe, expected),
                 None => security::peer(pipe, id, false),
             },
-            current,
+            || account_cache.check(false),
             Instant::now,
         )?;
         workers.disconnect();
@@ -473,7 +548,7 @@ pub(super) fn run(parent_pid: u32, route: Option<crate::prelogin_route::Source>)
         let stopped = unsafe {
             WaitForSingleObject(stop.0, 0) == WAIT_OBJECT_0
                 || WaitForSingleObject(parent.0, 0) == WAIT_OBJECT_0
-                || !current()
+                || !account_cache.check(true)
         };
         if stopped {
             break;
@@ -697,9 +772,10 @@ struct Native {
     id: u32,
     injector: Injector,
     priority: std::sync::Arc<std::sync::atomic::AtomicI32>,
+    cached_priority: i32,
+    next_priority_read: Instant,
     released: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    account: crate::console_policy::Account,
-    source: Option<crate::prelogin_route::Source>,
+    account_cache: Arc<AccountCache>,
 }
 impl crate::helper::Native for Native {
     fn apply(&mut self, command: Command) -> Reply {
@@ -708,11 +784,8 @@ impl crate::helper::Native for Native {
         // Check the physical console at execution (not just the service notification), so
         // queued input cannot enter a retired session after PIN/account switching.
         // Release still acts on the old attached desktop before the helper exits.
-        // SAFETY: read-only console query.
-        let result = if command != Command::Release
-            && (!console::matches_account(self.id, &self.account)
-                || self.source.as_ref().is_some_and(|s| !console::source_current(s)))
-        {
+        let force_account = matches!(command, Command::Ping | Command::DragRelease { .. });
+        let result = if command != Command::Release && !self.account_cache.check(force_account) {
             stage = ErrorStage::Liveness;
             Err(denied())
         } else {
@@ -724,15 +797,38 @@ impl crate::helper::Native for Native {
                 }
             })
         };
-        let priority = oink_foundation::realtime::read_back().map_or(-1, |p| p.native);
-        self.priority.store(priority, std::sync::atomic::Ordering::Release);
-        response(
+        let now = Instant::now();
+        if command == Command::Ping || now >= self.next_priority_read {
+            self.cached_priority = oink_foundation::realtime::read_back().map_or(-1, |p| p.native);
+            self.priority
+                .store(self.cached_priority, std::sync::atomic::Ordering::Release);
+            self.next_priority_read = now + oink_foundation::realtime::READBACK_INTERVAL;
+        }
+        let cursor = read_cursor();
+        let cursor = if cursor.is_err()
+            && result.is_ok()
+            && matches!(
+                command,
+                Command::Move { .. } | Command::MoveRelative { .. } | Command::Position
+            ) {
+            // Desktop may have switched since the cached HDESK attach; re-attach and retry once.
+            self.injector.desktop_checked_at = None;
+            if self.injector.attach().is_ok() {
+                read_cursor()
+            } else {
+                cursor
+            }
+        } else {
+            cursor
+        };
+        response_with_cursor(
             result,
             stage,
             self.injector.desktop.as_ref(),
-            priority,
+            self.cached_priority,
             self.id,
             command,
+            cursor,
         )
     }
     fn release(&mut self) {
@@ -801,6 +897,17 @@ impl crate::helper::Query for Ordinary {
         )
     }
 }
+fn read_cursor() -> io::Result<POINT> {
+    // SAFETY: read-only query on THIS owner's attached desktop.
+    unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p)
+        }
+    }
+}
 fn response(
     result: io::Result<()>,
     stage: ErrorStage,
@@ -809,16 +916,7 @@ fn response(
     id: u32,
     command: Command,
 ) -> Reply {
-    // SAFETY: read-only query on THIS owner's attached desktop.
-    let cursor = unsafe {
-        let mut p = POINT::default();
-        if GetCursorPos(&mut p) == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(p)
-        }
-    };
-    response_with_cursor(result, stage, desktop, priority, id, command, cursor)
+    response_with_cursor(result, stage, desktop, priority, id, command, read_cursor())
 }
 fn response_with_cursor(
     mut result: io::Result<()>,

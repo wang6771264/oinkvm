@@ -28,6 +28,29 @@ pub(super) struct State {
     reconcile: Reconciler,
     diagnostics: crate::diagnostics::cursor_reconciliation::State,
     late: Option<Receiver<Snapshot>>,
+    last_motion_at: Option<Instant>,
+    sync_reconcile_needed: bool,
+    last_async_sequence: u64,
+}
+const IDLE_RECONCILE_GAP: Duration = Duration::from_millis(50);
+const EDGE_RECONCILE_MARGIN: f64 = 24.0;
+
+fn near_display_edge(router: &Router) -> bool {
+    let Some(pos) = router.local_pointer() else {
+        return true;
+    };
+    let Some(bounds) = router
+        .local_displays()
+        .iter()
+        .find(|d| d.bounds.contains(pos))
+        .map(|d| d.bounds)
+    else {
+        return true;
+    };
+    pos.x <= bounds.x + EDGE_RECONCILE_MARGIN
+        || pos.y <= bounds.y + EDGE_RECONCILE_MARGIN
+        || pos.x >= bounds.right() - EDGE_RECONCILE_MARGIN
+        || pos.y >= bounds.bottom() - EDGE_RECONCILE_MARGIN
 }
 pub(super) struct Pending {
     pub(super) peer: DeviceId,
@@ -46,7 +69,7 @@ pub(super) struct Pending {
 pub(super) fn pointer_motion(message: &Message, include_relative: bool) -> bool {
     fn input(msg: &InputMsg, include_relative: bool) -> bool {
         match msg {
-            InputMsg::Motion { .. } => true,
+            InputMsg::Motion { .. } | InputMsg::MotionDatagram { .. } => true,
             InputMsg::RelativeMotion { .. } => include_relative,
             InputMsg::Forwarded { msg, .. } => input(msg, include_relative),
             _ => false,
@@ -155,6 +178,8 @@ impl Driver {
     }
     pub(super) fn cursor_invalidate(&mut self) {
         self.cursor.context = None;
+        self.cursor.sync_reconcile_needed = true;
+        self.cursor.last_motion_at = None;
     }
     pub(super) fn cursor_scope(&mut self) {
         let router = self.adapter.router();
@@ -172,6 +197,9 @@ impl Driver {
         if self.cursor.context.as_ref() != Some(&context) {
             self.cursor.context = Some(context);
             self.cursor.scope = self.cursor.scope.wrapping_add(1);
+            self.cursor.sync_reconcile_needed = true;
+            self.cursor.last_motion_at = None;
+            self.cursor.last_async_sequence = 0;
             self.inject.pointer_scope(self.cursor.scope);
         }
     }
@@ -180,6 +208,7 @@ impl Driver {
         // SourceStart discards motion, including its virtual displacement. If
         // Router advances first, a later read timeout can replay the lost delta.
         if pointer_motion(&message, true) && self.inject.discard_source_motion() {
+            self.cursor.sync_reconcile_needed = true;
             return;
         }
         let router = self.adapter.router();
@@ -191,6 +220,25 @@ impl Driver {
             && (!router.game_mode().active || game_escape)
             && !router.local_displays().is_empty()
         {
+            let mwb_zero_reconcile = self.mwb_mode_enabled() && !game_escape;
+            let idle_resumed = self
+                .cursor
+                .last_motion_at
+                .is_none_or(|at| self.now.saturating_duration_since(at) >= IDLE_RECONCILE_GAP);
+            let need_sync = !mwb_zero_reconcile
+                && (game_escape
+                    || self.cursor.sync_reconcile_needed
+                    || idle_resumed
+                    || near_display_edge(router)
+                    || router.system_cursor_clip_status().0.is_some());
+            self.cursor.last_motion_at = Some(self.now);
+            if !need_sync {
+                // Continuous motion fast path: skip per-frame synchronous FIFO
+                // CursorRead ping-pong and rely on periodic async readback / edge barriers.
+                self.adapter.inbound(peer, message);
+                return;
+            }
+            self.cursor.sync_reconcile_needed = false;
             // Later motion from this stream may join this read. The first ordering
             // boundary stays in lookahead until the entire displacement is routed.
             debug_assert!(self.cursor.pending.is_none());
@@ -215,6 +263,11 @@ impl Driver {
             });
             return;
         }
+        // Non-motion events (clicks, drags, keys) request fresh reconciliation on next move
+        // in default mode, while MWB mode skips motion reconciliation entirely.
+        if !self.mwb_mode_enabled() && !pointer_motion(&message, true) {
+            self.cursor.sync_reconcile_needed = true;
+        }
         if clip_decision(&message) {
             self.refresh_system_cursor_clip();
         }
@@ -222,6 +275,35 @@ impl Driver {
     }
     pub(super) fn cursor_resume(&mut self) {
         self.cursor_scope();
+        if !self.mwb_mode_enabled()
+            && let Some(async_sample) = self.inject.async_cursor_sample()
+            && async_sample.scope == self.cursor.scope
+            && async_sample.snapshot.observation.sequence > self.cursor.last_async_sequence
+        {
+            self.cursor.last_async_sequence = async_sample.snapshot.observation.sequence;
+            if let Some(clip) = async_sample.snapshot.clip {
+                let before = self.adapter.router().system_cursor_clip_status().0;
+                if clip != before {
+                    self.adapter.router_mut().set_system_cursor_clip(clip);
+                    self.cursor.sync_reconcile_needed = true;
+                }
+            }
+            if let (Some(actual), Some(expected)) = (
+                async_sample.snapshot.observation.position,
+                async_sample.snapshot.observation.expected,
+            ) && expected.scope == self.cursor.scope
+            {
+                let tol = if expected.tolerance.is_finite() {
+                    expected.tolerance.max(0.) + 1.0
+                } else {
+                    1.0
+                };
+                let near = |p: oink_foundation::Point| (p.x - actual.x).abs() <= tol && (p.y - actual.y).abs() <= tol;
+                if !near(expected.target) && !expected.before.is_some_and(near) {
+                    self.cursor.sync_reconcile_needed = true;
+                }
+            }
+        }
         if let Some(late) = self.cursor.late.take() {
             match late.try_recv() {
                 Ok(sample) => self.cursor.diagnostics.late(sample.read_us),
@@ -246,6 +328,7 @@ impl Driver {
         // The press may have begun while this packet waited for its FIFO read.
         // Apply the same discard policy before either reconciliation or timeout.
         if self.inject.discard_source_motion() {
+            self.cursor.sync_reconcile_needed = true;
             return;
         }
         if pending.game_escape
@@ -277,6 +360,7 @@ impl Driver {
                 self.inject.trace.as_deref(),
             );
             self.cursor.late = Some(pending.read);
+            self.cursor.sync_reconcile_needed = true;
             // No sample, rebase, clip refresh, fault or retroactive replay. Route
             // from today's predicted state and let later input follow in FIFO.
             self.input_time = pending.time;

@@ -164,6 +164,14 @@ fn send(inputs: &[INPUT]) -> Result<(), InputError> {
 }
 
 fn deliver(inputs: &[INPUT]) -> Result<(), InputError> {
+    if service::can_direct_pointer() && service::is_pure_pointer_motion(inputs) {
+        if warp::send(inputs) as usize == inputs.len() {
+            return Ok(());
+        }
+        // UAC / secure desktop or protected target rejected direct UIAccess SendInput:
+        // fall back seamlessly to the SYSTEM helper for this event and cooldown briefly.
+        service::note_direct_fallback();
+    }
     if service::send(inputs)? {
         return Ok(());
     }
@@ -200,6 +208,14 @@ impl InputBackend for WinInput {
 
     fn set_quicker_compat(&self, enabled: bool) {
         crate::quicker_compat::set_enabled(enabled);
+    }
+
+    fn set_direct_injection_allowed(&self, allowed: bool) {
+        service::set_direct_injection_allowed(allowed);
+    }
+
+    fn set_mwb_mode(&self, enabled: bool) {
+        pointer_capture::set_mwb_mode(enabled);
     }
 
     fn set_source_foreground(&self, enabled: bool) {
@@ -757,8 +773,22 @@ impl InputBackend for WinInput {
     }
 
     fn cursor_position(&self) -> Result<Point, InputError> {
+        let on_hook = hook::on_hook_thread();
+        // On an unlocked normal desktop with UIAccess=1, read GetCursorPos in-process
+        // (0 Pipe IPC). Any failure falls back seamlessly to the SYSTEM helper.
+        if on_hook || service::can_direct_pointer() {
+            let _dpi = dpi::ThreadDpiGuard::per_monitor_v2();
+            let mut p = POINT::default();
+            // SAFETY: 输出参数指向本地变量。
+            if unsafe { GetCursorPos(&mut p) }.is_ok() {
+                return Ok(Point::new(f64::from(p.x), f64::from(p.y)));
+            }
+            if !on_hook {
+                service::note_direct_fallback();
+            }
+        }
         // Hook callbacks must never wait on IPC. They already run on their desktop.
-        if !hook::on_hook_thread()
+        if !on_hook
             && let Some(s) = service::optional(oink_winsvc::wire::Command::Position)?
         {
             return Ok(Point::new(f64::from(s.x), f64::from(s.y)));

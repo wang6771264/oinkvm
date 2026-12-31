@@ -147,6 +147,17 @@ hot_map!(InputRelativeMotion, no_validation, {
     102 => capture_time_us: Option<u32> = optional;
 });
 
+hot_map!(InputMotionDatagram, no_validation, {
+    1 => epoch: u64 = required;
+    2 => generation: u64 = required;
+    3 => seq: u64 = required;
+    4 => x: f64 = required;
+    5 => y: f64 = required;
+    100 => origin: Option<Boot> = optional;
+    101 => forwarded_hops: u8 = 0;
+    102 => capture_time_us: Option<u32> = optional;
+});
+
 hot_map!(InputVolume, validate_volume, {
     1 => code: u32 = required;
     2 => pressed: bool = required;

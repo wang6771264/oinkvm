@@ -215,18 +215,18 @@ pub enum SpeedMode {
 }
 
 /// Local source-side normal pointer-motion budget; game-relative input is unchanged.
-/// The owner preference defaults to 125 Hz.
+/// Defaults to Unlimited (1:1 immediate with adaptive backpressure coalescing).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventFrequency {
     /// Two-event burst capacity, refilling one event every 8 ms. Ordering barriers flush early.
-    #[default]
     Hz125,
     /// The same bucket refilling every 4 ms.
     Hz250,
     /// The same bucket refilling every 2 ms.
     Hz500,
-    /// Send every source motion immediately, without coalescing.
+    /// Send every source motion immediately, without coalescing (coalesces briefly only under queue backpressure).
+    #[default]
     Unlimited,
 }
 

@@ -520,7 +520,10 @@ impl InputStreams {
                 QueueSpec::reliable(StreamKind::Input).0,
                 self.config
                     .peer_agreement(peer)
-                    .filter(|agreement| agreement.contains("oink.input.relative/1"))
+                    .filter(|agreement| {
+                        agreement.contains("oink.input.relative/1")
+                            || agreement.contains("oink.input.motion-datagram/1")
+                    })
                     .map(|_| QueueSpec::datagram(StreamKind::Input)),
             ) {
                 Ok((input, motion)) => {
@@ -656,13 +659,12 @@ impl StreamModule for InputStreams {
             return;
         };
         p.wait_since.get_or_insert_with(Instant::now);
-        let relative = self
-            .config
-            .peer_agreement(peer)
-            .is_some_and(|agreement| agreement.contains("oink.input.relative/1"));
+        let expects_datagram = self.config.peer_agreement(peer).is_some_and(|agreement| {
+            agreement.contains("oink.input.relative/1") || agreement.contains("oink.input.motion-datagram/1")
+        });
         if stream.tag.kind != StreamKind::Input
             || stream.priority != Priority::Interactive
-            || stream.has_datagram != relative
+            || stream.has_datagram != expects_datagram
         {
             stream.reject(StreamCode::Invalid);
             return;

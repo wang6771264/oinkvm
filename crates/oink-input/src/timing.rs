@@ -83,6 +83,7 @@ pub struct InjectionTiming {
     next: AtomicUsize,
     retired: AtomicUsize,
     slots: Box<[AtomicU64]>,
+    live_bitmap: Box<[AtomicU64]>,
     wait_max: AtomicU64,
     native_max: [AtomicU64; CALL_CLASSES],
     completed: AtomicU64,
@@ -96,16 +97,20 @@ pub struct Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         self.owner.slots[self.slot].store(0, Ordering::Release);
+        self.owner.live_bitmap[self.slot / 64].fetch_and(!(1u64 << (self.slot % 64)), Ordering::Release);
         self.owner.retired.fetch_add(1, Ordering::Release);
     }
 }
 impl InjectionTiming {
     pub fn new(queue_capacity: usize) -> Arc<Self> {
+        let count = queue_capacity + 1;
+        let words = count.div_ceil(64);
         Arc::new(Self {
             start: Instant::now(),
             next: AtomicUsize::new(0),
             retired: AtomicUsize::new(0),
-            slots: (0..=queue_capacity).map(|_| AtomicU64::new(0)).collect(),
+            slots: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            live_bitmap: (0..words).map(|_| AtomicU64::new(0)).collect(),
             wait_max: AtomicU64::new(0),
             native_max: std::array::from_fn(|_| AtomicU64::new(0)),
             completed: AtomicU64::new(0),
@@ -125,6 +130,7 @@ impl InjectionTiming {
                 .compare_exchange(0, self.micros(at), Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.live_bitmap[slot / 64].fetch_or(1u64 << (slot % 64), Ordering::Release);
                 return Pending {
                     owner: self.clone(),
                     slot,
@@ -141,12 +147,22 @@ impl InjectionTiming {
         if self.next.load(Ordering::Relaxed) == retired {
             return None;
         }
-        self.slots
-            .iter()
-            .map(|slot| slot.load(Ordering::Acquire))
-            .filter(|stamp| *stamp != 0)
-            .min()
-            .map(|stamp| self.start + std::time::Duration::from_micros(stamp - 1))
+        let mut min_stamp: Option<u64> = None;
+        for (word_idx, word) in self.live_bitmap.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot = word_idx * 64 + bit;
+                if let Some(cell) = self.slots.get(slot) {
+                    let stamp = cell.load(Ordering::Acquire);
+                    if stamp != 0 {
+                        min_stamp = Some(min_stamp.map_or(stamp, |old| old.min(stamp)));
+                    }
+                }
+            }
+        }
+        min_stamp.map(|stamp| self.start + std::time::Duration::from_micros(stamp - 1))
     }
     pub fn waited(&self, micros: u64) {
         self.wait_max.fetch_max(micros, Ordering::Relaxed);

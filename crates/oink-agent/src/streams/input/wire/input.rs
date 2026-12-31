@@ -189,6 +189,23 @@ pub(super) fn encode(input: &InputMsg, time: Option<n::CaptureTime>, out: &mut [
             ],
             out,
         ),
+        InputMsg::MotionDatagram {
+            epoch,
+            generation,
+            seq,
+            x,
+            y,
+        } => emit(
+            "InputMotionDatagram",
+            &[
+                (1, V::Uint(*epoch)),
+                (2, V::Uint(*generation)),
+                (3, V::Uint(*seq)),
+                (4, V::F64(*x)),
+                (5, V::F64(*y)),
+            ],
+            out,
+        ),
         InputMsg::Key { code, pressed } => emit(
             "InputKey",
             &[(1, V::Uint(u64::from(code.0))), (2, V::Bool(*pressed))],
@@ -475,6 +492,16 @@ pub(super) fn decode(frame: OpaqueFrame<'_>) -> v1::Result<Packet> {
         hot::Message::InputRelativeMotion(v) => decoded!(
             v,
             InputMsg::RelativeMotion {
+                epoch: v.epoch()?,
+                generation: v.generation()?,
+                seq: v.seq()?,
+                x: v.x()?,
+                y: v.y()?
+            }
+        ),
+        hot::Message::InputMotionDatagram(v) => decoded!(
+            v,
+            InputMsg::MotionDatagram {
                 epoch: v.epoch()?,
                 generation: v.generation()?,
                 seq: v.seq()?,

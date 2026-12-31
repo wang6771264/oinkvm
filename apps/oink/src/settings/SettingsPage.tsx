@@ -337,6 +337,7 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             case 'takeForegroundOnLeave':
             case 'lowLatencyNetwork':
             case 'quickerCompat':
+            case 'mwbMode':
             case 'syncUnlock':
             case 'syncLock':
             case 'keepAwake':

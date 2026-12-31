@@ -97,6 +97,16 @@ pub enum InputMsg {
         x: f64,
         y: f64,
     },
+    /// Cumulative reference-plane desktop motion for one ordering generation.
+    /// Ordinary motion rides on lossy QUIC datagrams (I1); ordering barriers
+    /// flush the final generation total on reliable I0 before clicks/keys/focus.
+    MotionDatagram {
+        epoch: u64,
+        generation: u64,
+        seq: u64,
+        x: f64,
+        y: f64,
+    },
     /// Deliver volume directly to this device, regardless of focus. Never forward again.
     /// Only volume usages are accepted; modifiers are keyboard E0–E7 bits.
     Volume {
@@ -140,8 +150,17 @@ impl InputMsg {
     /// 是否走不可靠的低延迟通道（datagram）。
     pub fn is_datagram(&self) -> bool {
         match self {
-            InputMsg::RelativeMotion { .. } => true,
+            InputMsg::RelativeMotion { .. } | InputMsg::MotionDatagram { .. } => true,
             InputMsg::Forwarded { msg, .. } => msg.is_datagram(),
+            _ => false,
+        }
+    }
+
+    /// 是否为桌面累积位移报文（可在 I1 Datagram 或 I0 Reliable 屏障上承载）。
+    pub fn is_motion_datagram(&self) -> bool {
+        match self {
+            InputMsg::MotionDatagram { .. } => true,
+            InputMsg::Forwarded { msg, .. } => msg.is_motion_datagram(),
             _ => false,
         }
     }

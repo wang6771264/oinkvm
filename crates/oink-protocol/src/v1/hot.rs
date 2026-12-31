@@ -503,6 +503,7 @@ hot_messages!(
     InputKeyRepeat,
     InputGesture,
     InputRelativeMotion,
+    InputMotionDatagram,
     InputVolume,
     InputTouchpadContacts,
     InputVolumeKeyOrigin,

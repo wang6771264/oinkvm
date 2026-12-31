@@ -159,6 +159,14 @@ pub trait InputBackend: Send + Sync {
     /// injection carries `dwExtraInfo = 0`. Other platforms ignore it.
     fn set_quicker_compat(&self, _enabled: bool) {}
 
+    /// Hint whether the current session is on an unlocked ordinary desktop where
+    /// Windows UIAccess=1 in-process pointer injection / GetCursorPos is permitted.
+    fn set_direct_injection_allowed(&self, _allowed: bool) {}
+
+    /// Windows-local MWB ultra-low-latency mode hint (skips background GDI cursor
+    /// transparency scans and pairs with process-level realtime scheduling).
+    fn set_mwb_mode(&self, _enabled: bool) {}
+
     /// Atomic only: no native permission query on capture/injection threads.
     fn input_safety(&self) -> session_gate::InputSafety {
         Default::default()

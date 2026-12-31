@@ -167,6 +167,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'takeForegroundOnLeave', only: 'win', get label() { return tr('指针离开时接管前台'); }, get desc() { return tr('指针离开本机时，接管前台应用，避免本机运行读取物理按键的应用时，按键同时在两边生效。若部分应用在指针离开后行为异常，可关闭此开关。'); }, get keywords() { return tr('前台 窗口 游戏 捕获 点击 按键 全屏'); } },
             { id: 'forwardInjectedInput', only: 'win', get label() { return tr('转发程序注入的输入'); }, get desc() { return tr('关闭时，用本机控制其它设备时，本机其它程序注入的输入不转发至被控设备'); }, get keywords() { return tr('程序 注入 输入 转发 模拟 自动化 宏 辅助功能 SendInput computer use'); } },
             { id: 'quickerCompat', only: 'win', get label() { return tr('Quicker 兼容模式'); }, get desc() { return tr('使本机被控制时 Quicker 能正常使用'); }, get keywords() { return tr('Quicker 轮盘 手势 兼容'); } },
+            { id: 'mwbMode', only: 'win', get label() { return tr('极速直通模式（MWB Mode）'); }, get desc() { return tr('提升后台进程与调度优先级，跳过连续移动对账并严格 1:1 透传指针移动以逼近原生手感'); }, get keywords() { return tr('MWB 极速 低延迟 丝滑 卡顿 直通 实时 realtime'); } },
             { id: 'lowLatencyNetwork', only: 'mac', get label() { return tr('使用低延迟网络'); }, get desc() { return tr('在 Oink 转发键鼠或音频时，请求使用低延迟网络，网络带宽可能下降'); } },
             { id: 'pollLimit', get label() {
                     return tr('指针事件频率上限');

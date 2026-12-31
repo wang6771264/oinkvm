@@ -320,6 +320,27 @@ it('defaults Quicker compatibility off and saves only that local field',async()=
   }
 });
 
+it('defaults MWB mode off and saves only that local field',async()=>{
+  mocks.input.mockImplementation(async patch=>{
+    mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};
+    mocks.listeners.forEach(listener=>listener());
+  });
+  const mounted=renderHook(usePreferences);
+  expect(mounted.result.current.prefs.mwbMode).toBe(false);
+  expect(mounted.result.current.canEdit('mwbMode')).toBe(true);
+  mounted.unmount();
+  for(const enabled of [true,false]) {
+    const editing=renderHook(usePreferences);
+    mocks.input.mockClear();
+    await act(async()=>editing.result.current.set('mwbMode',enabled));
+    expect(mocks.input).toHaveBeenCalledExactlyOnceWith({mwb_mode:enabled});
+    editing.unmount();
+    const reloaded=renderHook(usePreferences);
+    expect(reloaded.result.current.prefs.mwbMode).toBe(enabled);
+    reloaded.unmount();
+  }
+});
+
 it('defaults foreground capture off for old settings and saves only the local edited field',async()=>{
   mocks.input.mockImplementation(async patch=>{
     mocks.state={...mocks.state,input:{...(mocks.state.input as object),...patch}};

@@ -349,6 +349,7 @@ fn coalesced_motion_keeps_latest_source_time_and_button_barrier_order() {
     let mut h = Harness::new();
     let (mut read, _) = h.outbound(1);
     drain(&mut read);
+    h.driver.budget.reset(crate::api::EventFrequency::Hz125, h.driver.now);
     h.driver.budget.consume(h.driver.now);
     h.driver.budget.consume(h.driver.now);
     let marked = crate::usage_days::captured(|| {
@@ -2912,6 +2913,9 @@ fn target_cursor_complete_native_read(h: &mut Harness) {
 fn target_cursor_native_fifo_rebases_first_move_and_never_replays_accepted_delta() {
     let (mut h, backend, _) = target_cursor_fixture();
     for (seq, x) in [(1, 400.), (2, 500.)] {
+        if seq > 1 {
+            h.driver.now += Duration::from_millis(50);
+        }
         backend.set_cursor(oink_foundation::Point::new(x, 100.));
         target_cursor_move(&mut h, seq);
         target_cursor_complete_native_read(&mut h);

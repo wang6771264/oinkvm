@@ -1,8 +1,11 @@
 //! Read-only 50 ms sampling. No window/GDI queries run in input callbacks.
 //! Native compilation and bounded desktop injection validated on Windows 11 (2026-10-09).
 //! Physical HID and installed cross-device routing remain separate acceptance checks.
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use oink_foundation::Point;
 use windows::Win32::Foundation::RECT;
@@ -12,17 +15,35 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::pointer_capture::CaptureSample;
 use crate::pointer_capture::windows::{Bounds, MotionBatch, WindowsSample, cursor_hidden, unchanged_render};
 
-static MOTION: OnceLock<(Instant, Mutex<MotionBatch>)> = OnceLock::new();
+struct AtomicMotion {
+    origin: Instant,
+    first: AtomicU64,
+    last: AtomicU64,
+}
+static MOTION: OnceLock<AtomicMotion> = OnceLock::new();
+static MWB_MODE: AtomicBool = AtomicBool::new(false);
 
-fn motion_state() -> &'static (Instant, Mutex<MotionBatch>) {
-    MOTION.get_or_init(|| (Instant::now(), Mutex::new(MotionBatch::default())))
+const CURSOR_GDI_CACHE_TTL: Duration = Duration::from_millis(500);
+static CURSOR_GDI_CACHE: Mutex<Option<(usize, Instant, Option<bool>)>> = Mutex::new(None);
+
+pub(super) fn set_mwb_mode(enabled: bool) {
+    MWB_MODE.store(enabled, Ordering::Release);
+}
+
+fn motion_state() -> &'static AtomicMotion {
+    MOTION.get_or_init(|| AtomicMotion {
+        origin: Instant::now(),
+        first: AtomicU64::new(0),
+        last: AtomicU64::new(0),
+    })
 }
 
 pub(super) fn record_motion(nonzero: bool) {
     if nonzero {
-        let (origin, batch) = motion_state();
-        let mut batch = batch.lock().unwrap_or_else(|e| e.into_inner());
-        batch.record(origin.elapsed().as_micros() as u64);
+        let state = motion_state();
+        let stamp = state.origin.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64 + 1;
+        let _ = state.first.compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Relaxed);
+        state.last.store(stamp, Ordering::Release);
     }
 }
 
@@ -50,7 +71,7 @@ pub(super) fn sample() -> Option<CaptureSample> {
         }
         let showing = info.flags.0 & CURSOR_SHOWING.0 != 0;
         let suppressed = info.flags.0 & CURSOR_SUPPRESSED.0 != 0;
-        let transparent = if showing && !suppressed {
+        let transparent = if showing && !suppressed && !MWB_MODE.load(Ordering::Acquire) {
             transparent_cursor(info.hCursor)
         } else {
             None
@@ -88,16 +109,24 @@ pub(super) fn sample() -> Option<CaptureSample> {
         if foreground != GetForegroundWindow() || info.flags != after.flags || info.hCursor != after.hCursor {
             return None;
         }
-        let (origin, motion) = motion_state();
-        let mut motion = motion.lock().unwrap_or_else(|e| e.into_inner());
-        let sampled_at = origin.elapsed().as_micros() as u64;
+        let state = motion_state();
+        let sampled_at = state.origin.elapsed().as_micros() as u64;
+        let first = state.first.swap(0, Ordering::AcqRel);
+        let last = state.last.swap(0, Ordering::AcqRel);
+        let mut batch = MotionBatch::default();
+        if first != 0 {
+            batch.record(first - 1);
+        }
+        if last != 0 {
+            batch.record(last - 1);
+        }
         Some(CaptureSample {
             windows: Some(WindowsSample {
                 sampled_at,
                 fullscreen,
                 at_edge: fullscreen
                     && bounds(monitor.rcMonitor).outermost_pixel(after.ptScreenPos.x, after.ptScreenPos.y),
-                motion: std::mem::take(&mut *motion),
+                motion: batch,
             }),
             hidden,
             application_hidden: Some(application_hidden),
@@ -117,6 +146,15 @@ pub(super) fn sample() -> Option<CaptureSample> {
 fn transparent_cursor(cursor: HCURSOR) -> Option<bool> {
     if cursor.is_invalid() {
         return None;
+    }
+    let key = cursor.0 as usize;
+    let now = Instant::now();
+    if let Ok(guard) = CURSOR_GDI_CACHE.lock()
+        && let Some((cached_key, cached_at, cached_result)) = *guard
+        && cached_key == key
+        && now.saturating_duration_since(cached_at) < CURSOR_GDI_CACHE_TTL
+    {
+        return cached_result;
     }
     // SAFETY: GetIconInfo allocates caller-owned bitmaps. Each successful allocation
     // is freed below, on success and failure; the system cursor itself is borrowed.
@@ -155,6 +193,9 @@ fn transparent_cursor(cursor: HCURSOR) -> Option<bool> {
         }
         if !icon.hbmMask.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(icon.hbmMask.0));
+        }
+        if let Ok(mut guard) = CURSOR_GDI_CACHE.lock() {
+            *guard = Some((key, now, result));
         }
         result
     }

@@ -58,6 +58,7 @@ export interface Prefs {
     forwardInjectedInput: boolean;
     takeForegroundOnLeave: boolean;
     quickerCompat: boolean;
+    mwbMode: boolean;
     syncUnlock: boolean;
     syncLock: boolean;
     pointerTrail: 'never' | 'circle' | 'always';
@@ -89,7 +90,7 @@ export const DEFAULT_PREFS: Prefs = {
     capsSplit: false,
     allowFnMapping: false,
     lowLatencyNetwork: true,
-    pollLimit: '125',
+    pollLimit: 'none',
     scrollInvert: false,
     forwardWheelByLines: true,
     pointerGain: 1,
@@ -100,6 +101,7 @@ export const DEFAULT_PREFS: Prefs = {
     forwardInjectedInput: true,
     takeForegroundOnLeave: false,
     quickerCompat: false,
+    mwbMode: false,
     syncUnlock: false,
     syncLock: false,
     pointerTrail: 'circle',

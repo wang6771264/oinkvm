@@ -61,7 +61,8 @@
     "oink.cloud-file-links/1",
     "oink.input.lock-remote-windows/1",
     "oink.auto-unlock.sync/1",
-    "oink.sync-lock/1"
+    "oink.sync-lock/1",
+    "oink.input.motion-datagram/1"
   ],
   "diagnostic_events": [
     "protocol-violation/1",
@@ -5620,6 +5621,80 @@
           }
         ],
         "name": "InputVolumeKeyOrigin"
+      }
+    },
+    {
+      "capabilities": [
+        "oink.input/1",
+        "oink.input.motion-datagram/1"
+      ],
+      "id": 525,
+      "name": "InputMotionDatagram",
+      "pause": "Suspend",
+      "routes": [
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Datagram"
+        },
+        {
+          "extra_capabilities": [],
+          "kind": 3,
+          "transport": "Reliable"
+        }
+      ],
+      "schema": {
+        "fields": [
+          {
+            "absence": "required",
+            "key": 1,
+            "name": "epoch",
+            "shape": "u64"
+          },
+          {
+            "absence": "required",
+            "key": 2,
+            "name": "generation",
+            "shape": "u64"
+          },
+          {
+            "absence": "required",
+            "key": 3,
+            "name": "seq",
+            "shape": "u64"
+          },
+          {
+            "absence": "required",
+            "key": 4,
+            "name": "x",
+            "shape": "f64"
+          },
+          {
+            "absence": "required",
+            "key": 5,
+            "name": "y",
+            "shape": "f64"
+          },
+          {
+            "absence": "optional",
+            "key": 100,
+            "name": "origin",
+            "shape": "Option<Boot>"
+          },
+          {
+            "absence": "0",
+            "key": 101,
+            "name": "forwarded_hops",
+            "shape": "u8"
+          },
+          {
+            "absence": "optional",
+            "key": 102,
+            "name": "capture_time_us",
+            "shape": "Option<u32>"
+          }
+        ],
+        "name": "InputMotionDatagram"
       }
     },
     {
@@ -24394,6 +24469,59 @@
         }
       ],
       "name": "InputMotion"
+    },
+    {
+      "fields": [
+        {
+          "absence": "required",
+          "key": 1,
+          "name": "epoch",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 2,
+          "name": "generation",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 3,
+          "name": "seq",
+          "shape": "u64"
+        },
+        {
+          "absence": "required",
+          "key": 4,
+          "name": "x",
+          "shape": "f64"
+        },
+        {
+          "absence": "required",
+          "key": 5,
+          "name": "y",
+          "shape": "f64"
+        },
+        {
+          "absence": "optional",
+          "key": 100,
+          "name": "origin",
+          "shape": "Option<Boot>"
+        },
+        {
+          "absence": "0",
+          "key": 101,
+          "name": "forwarded_hops",
+          "shape": "u8"
+        },
+        {
+          "absence": "optional",
+          "key": 102,
+          "name": "capture_time_us",
+          "shape": "Option<u32>"
+        }
+      ],
+      "name": "InputMotionDatagram"
     },
     {
       "fields": [

@@ -3,8 +3,79 @@ use crate::InputError;
 pub use client::ServiceStatus;
 use oink_foundation::Point;
 use oink_winsvc::{client, wire::Command};
-use std::{io, sync::OnceLock};
+use std::{
+    io,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+const DIRECT_FALLBACK_COOLDOWN_MS: u64 = 500;
+static DIRECT_ALLOWED: AtomicBool = AtomicBool::new(true);
+static FALLBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+static DIRECT_FALLBACK_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn fallback_now_ms() -> u64 {
+    FALLBACK_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX - DIRECT_FALLBACK_COOLDOWN_MS - 1)) as u64
+        + 1
+}
+
+pub(super) fn set_direct_injection_allowed(allowed: bool) {
+    DIRECT_ALLOWED.store(allowed, Ordering::Release);
+}
+
+pub(super) fn note_direct_fallback() {
+    let until = fallback_now_ms().saturating_add(DIRECT_FALLBACK_COOLDOWN_MS);
+    DIRECT_FALLBACK_UNTIL_MS.fetch_max(until, Ordering::AcqRel);
+}
+
+fn has_uiaccess() -> bool {
+    static UIACCESS: OnceLock<bool> = OnceLock::new();
+    *UIACCESS.get_or_init(|| oink_winsvc::backend::uiaccess().unwrap_or(false))
+}
+
+/// True when this process holds UIAccess=1 on an unlocked normal desktop and may
+/// issue high-frequency pointer SendInput / GetCursorPos in-process with zero Pipe IPC.
+/// Any failure immediately falls back to the privileged SYSTEM helper.
+pub(super) fn can_direct_pointer() -> bool {
+    if oink_foundation::debug_env!(os "OINK_REQUIRE_INPUT_SERVICE").is_some()
+        || super::profile::current() == super::profile::PRELOGIN
+        || !DIRECT_ALLOWED.load(Ordering::Acquire)
+        || !has_uiaccess()
+    {
+        return false;
+    }
+    let until = DIRECT_FALLBACK_UNTIL_MS.load(Ordering::Acquire);
+    until == 0 || fallback_now_ms() >= until
+}
+
+/// Only pure pointer moves (Move / MoveRelative) bypass the helper ledger.
+/// Buttons, drags, wheels and keys continue using the helper's held-input cleanup ledger.
+pub(super) fn is_pure_pointer_motion(inputs: &[INPUT]) -> bool {
+    if inputs.len() != 1 || inputs[0].r#type != INPUT_MOUSE {
+        return false;
+    }
+    // SAFETY: r#type == INPUT_MOUSE selects the mi union member.
+    let flags = unsafe { inputs[0].Anonymous.mi.dwFlags };
+    let non_motion = MOUSEEVENTF_LEFTDOWN
+        | MOUSEEVENTF_LEFTUP
+        | MOUSEEVENTF_RIGHTDOWN
+        | MOUSEEVENTF_RIGHTUP
+        | MOUSEEVENTF_MIDDLEDOWN
+        | MOUSEEVENTF_MIDDLEUP
+        | MOUSEEVENTF_XDOWN
+        | MOUSEEVENTF_XUP
+        | MOUSEEVENTF_WHEEL
+        | MOUSEEVENTF_HWHEEL;
+    flags.contains(MOUSEEVENTF_MOVE) && (flags & non_motion).0 == 0
+}
 /// Explicit diagnostic probe: always contacts the service, including from untrusted paths.
 pub fn probe() -> Result<ServiceStatus, String> {
     client::probe().map_err(|e| e.to_string())

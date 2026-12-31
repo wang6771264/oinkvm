@@ -57,7 +57,7 @@ fn exercise(type_id: u16, fields: &[(u32, V<'_>)]) {
     let agreement = v1::admission::Agreement::new(v1::registry::CAPABILITIES.iter().map(|s| (*s).to_owned())).unwrap();
     let context = v1::admission::Context {
         kind: if type_id >= 0x0600 { 5 } else { 3 },
-        transport: if matches!(type_id, 0x0209 | 0x0604 | 0x0606 | 0x0618 | 0x0619) {
+        transport: if matches!(type_id, 0x0209 | 0x020d | 0x0604 | 0x0606 | 0x0618 | 0x0619) {
             v1::registry::Transport::Datagram
         } else {
             v1::registry::Transport::Reliable
@@ -118,6 +118,15 @@ fn exercise(type_id: u16, fields: &[(u32, V<'_>)]) {
                 black_box((v.source().unwrap(), v.gesture().unwrap().kind().unwrap()));
             }
             hot::Message::InputRelativeMotion(v) => {
+                black_box((
+                    v.epoch().unwrap(),
+                    v.generation().unwrap(),
+                    v.seq().unwrap(),
+                    v.x().unwrap(),
+                    v.y().unwrap(),
+                ));
+            }
+            hot::Message::InputMotionDatagram(v) => {
                 black_box((
                     v.epoch().unwrap(),
                     v.generation().unwrap(),
@@ -295,6 +304,16 @@ fn every_input_and_media_capture_encode_decode_and_typed_access_is_allocation_fr
     );
     exercise(0x020c, &[(1, V::Uint(0)), (2, V::Map(&provenance))]);
     exercise(
+        0x020d,
+        &[
+            (1, V::Uint(1)),
+            (2, V::Uint(1)),
+            (3, V::Uint(700)),
+            (4, V::F64(1.25)),
+            (5, V::F64(-2.5)),
+        ],
+    );
+    exercise(
         0x0604,
         &[
             (1, V::Uint(u64::MAX)),
@@ -361,8 +380,8 @@ fn borrowed_profile_and_semantics_reject_malformed_before_dispatch() {
 fn every_hot_golden_including_nested_unknowns_uses_same_schema_and_zero_allocations() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1");
     let ids = [
-        0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208, 0x0209, 0x020a, 0x020b, 0x020c, 0x0604, 0x0606, 0x0618,
-        0x0619,
+        0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0207, 0x0208, 0x0209, 0x020a, 0x020b, 0x020c, 0x020d, 0x0604, 0x0606,
+        0x0618, 0x0619,
     ];
     for id in ids {
         for suffix in ["", "-future"] {
